@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Run the three CI configurations locally (mirrors .github/workflows/ci.yml):
+#   1. Release, universal (arm64+x86_64) + lipo check
+#   2. Debug, ASan+UBSan, native arch only
+#   3. RelWithDebInfo, TSan, native arch only
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+NATIVE="$(uname -m)"   # arm64 or x86_64; sanitizers cannot run in a universal build
+GEN=()
+if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+
+run_config() { # name build-type sanitize archs
+  local name="$1" type="$2" san="$3" archs="$4" dir="$ROOT/build-ci-$1"
+  echo "=== CI config: $name ($type, sanitize=$san, archs=$archs) ==="
+  cmake -S "$ROOT" -B "$dir" ${GEN[@]+"${GEN[@]}"} \
+    -DCMAKE_BUILD_TYPE="$type" -DHVDA_SANITIZE="$san" \
+    -DCMAKE_OSX_ARCHITECTURES="$archs" -DHVDA_BUILD_PLUGIN=OFF
+  cmake --build "$dir" --parallel
+  ctest --test-dir "$dir" --output-on-failure
+}
+
+"$ROOT/scripts/check_no_audio.sh"
+
+run_config release Release none "arm64;x86_64"
+archs="$(lipo -archs "$ROOT/build-ci-release/dsp/libhvda_dsp.a")"
+for a in arm64 x86_64; do
+  case " $archs " in *" $a "*) ;; *) echo "lipo check FAILED: libhvda_dsp.a archs = '$archs'" >&2; exit 1;; esac
+done
+echo "lipo check OK: $archs"
+
+ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}" run_config asan Debug asan "$NATIVE"
+run_config tsan RelWithDebInfo tsan "$NATIVE"
+echo "=== all CI configs passed ==="
