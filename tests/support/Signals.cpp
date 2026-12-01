@@ -9,6 +9,8 @@ namespace hvda::signals
 namespace
 {
 constexpr double kPi = 3.14159265358979323846;
+constexpr uint32_t kVowelSeed = 12345u;
+constexpr uint32_t kPulsesSeed = 54321u;
 
 size_t nFrames(double sec, double sr) { return static_cast<size_t>(std::llround(sec * sr)); }
 
@@ -161,7 +163,7 @@ AudioBuffer vowel(double f0, std::array<double, 3> formants, double sec, double 
 {
     auto b = makeMono(nFrames(sec, sr), sr);
     auto& x = b.data[0];
-    forEachPulse(f0, x.size(), sr, jitterPct, 12345u, [&](double p, size_t) { addImpulse(x, p, 1.0); });
+    forEachPulse(f0, x.size(), sr, jitterPct, kVowelSeed, [&](double p, size_t) { addImpulse(x, p, 1.0); });
 
     const double bw[3] = {80.0, 100.0, 120.0};
     for (int r = 0; r < 3; ++r)
@@ -182,13 +184,33 @@ AudioBuffer vowel(double f0, std::array<double, 3> formants, double sec, double 
     return b;
 }
 
+namespace
+{
+std::vector<double> pulsePositions(double f0, double sec, double sr, double jitterPct, uint32_t seed)
+{
+    std::vector<double> out;
+    forEachPulse(f0, nFrames(sec, sr), sr, jitterPct, seed, [&](double p, size_t) { out.push_back(p); });
+    return out;
+}
+} // namespace
+
+std::vector<double> vowelPulsePositions(double f0, double sec, double sr, double jitterPct)
+{
+    return pulsePositions(f0, sec, sr, jitterPct, kVowelSeed);
+}
+
+std::vector<double> pulsesPulsePositions(double f0, double sec, double sr, double jitterPct)
+{
+    return pulsePositions(f0, sec, sr, jitterPct, kPulsesSeed);
+}
+
 AudioBuffer pulses(double f0, double sec, double sr, const std::vector<double>& ampPattern, double jitterPct)
 {
     if (ampPattern.empty())
         throw std::invalid_argument("pulses: ampPattern must not be empty");
     auto b = makeMono(nFrames(sec, sr), sr);
     auto& x = b.data[0];
-    forEachPulse(f0, x.size(), sr, jitterPct, 54321u,
+    forEachPulse(f0, x.size(), sr, jitterPct, kPulsesSeed,
                  [&](double p, size_t i) { addImpulse(x, p, ampPattern[i % ampPattern.size()]); });
     return b;
 }

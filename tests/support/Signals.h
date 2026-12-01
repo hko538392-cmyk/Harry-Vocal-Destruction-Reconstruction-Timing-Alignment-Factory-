@@ -44,6 +44,11 @@ struct FryOptions
     uint32_t seed = 1u;
 };
 AudioBuffer fry(double sec, double sr, const FryOptions& opt);
+/// Ground truth: the exact (fractional-sample) pulse positions vowel() / pulses() place for the same
+/// f0, sec, sr and jitterPct (the impulse is centred there; the vowel's resonators are causal, so this
+/// is the glottal epoch).
+std::vector<double> vowelPulsePositions(double f0, double sec, double sr, double jitterPct = 0.0);
+std::vector<double> pulsesPulsePositions(double f0, double sec, double sr, double jitterPct = 0.0);
 /// silence .3, vowel, noise burst, vowel, silence .3 (shared fixture).
 AudioBuffer basicSequence(double sr);
 } // namespace hvda::signals
