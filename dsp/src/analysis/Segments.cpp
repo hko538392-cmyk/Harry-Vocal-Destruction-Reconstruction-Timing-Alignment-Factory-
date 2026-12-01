@@ -42,6 +42,20 @@ constexpr double kNacfVoiced = 0.5;
 constexpr double kMinHoleSec = 0.010;
 /// NACF input lowpass: keeps glottal harmonics, drops frication (voiced fricatives stay periodic).
 constexpr double kNacfLowpassHz = 3000.0;
+/// Jitter-tolerant NACF (voicing re-check and gap fill). Period jitter in rough or expressive voices
+/// reaches 2-3 % per period, so no single lag lines up every period of the window with the next:
+/// measured on a 110 Hz vowel with 3 % jitter, NACF at the tracked lag +/-1 sample is below 0.5 in 18 %
+/// of frames (down to 0.0), which carved consonant holes into a steady vowel. Instead the window's
+/// comparisons are split into chunks of about half a period (at most one pulse pair each), each aligned
+/// at its own best lag within this fraction of the tracked period, and the sums pooled (then >= 0.8 in
+/// every frame of the same vowel). Run-edge extension keeps the single-lag NACF: noise reads higher on
+/// the tolerant measure (white noise mean ~0.2 vs ~0.05, max < 0.46; still well below kNacfVoiced).
+constexpr double kNacfJitterFrac = 0.04;
+constexpr double kNacfChunksPerPeriod = 2.0;
+/// Gaps in the tracker's voicing up to this long between voiced frames are re-checked with the
+/// jitter-tolerant NACF (a strongly jittered stretch can lift the tracker's CMND over its threshold for
+/// a few frames; its 50 ms window means a real consonant gap is longer or aperiodic).
+constexpr double kJitterGapSec = 0.030;
 /// Lowpass settling pre-roll before each NACF window (a 3 kHz 2-pole settles in well under 1 ms).
 constexpr double kNacfPrerollSec = 0.003;
 /// NACF window: at least 15 ms (a few periods at normal f0), at least 2.5 periods at low f0.
@@ -351,8 +365,8 @@ private:
 
     /// Short-window normalised autocorrelation at period sr/hz around frame f's centre, on the signal
     /// lowpassed at kNacfLowpassHz (frication noise of a voiced fricative is high-band; the glottal
-    /// periodicity lives below it).
-    double nacf(size_t f, double hz)
+    /// periodicity lives below it). jitterTolerant: aligned chunk by chunk (see kNacfJitterFrac).
+    double nacf(size_t f, double hz, bool jitterTolerant)
     {
         if (!(hz > 0.0))
             return 0.0;
@@ -380,22 +394,67 @@ private:
         }
         const float* w = scratch_.data() + (w0 - p0);
         const int64_t len = w1 - w0;
-        double best = 0.0;
-        for (int64_t lag = std::max<int64_t>(1, lagHi - 2); lag <= lagHi; ++lag)
+        // Correlation sums of x[i] against x[i + lag] for i in [i0, i1) (and i + lag inside the window).
+        struct Sums
         {
             double xy = 0, xx = 0, yy = 0;
-            for (int64_t i = 0; i + lag < len; ++i)
+            double r() const
+            {
+                const double d = std::sqrt(xx * yy);
+                return d > 1e-12 ? xy / d : 0.0;
+            }
+        };
+        auto sums = [&](int64_t lag, int64_t i0, int64_t i1) {
+            Sums q;
+            for (int64_t i = i0; i < i1 && i + lag < len; ++i)
             {
                 const double a = w[i], b = w[i + lag];
-                xy += a * b;
-                xx += a * a;
-                yy += b * b;
+                q.xy += a * b;
+                q.xx += a * a;
+                q.yy += b * b;
             }
-            const double d = std::sqrt(xx * yy);
-            if (d > 1e-12)
-                best = std::max(best, xy / d);
+            return q;
+        };
+        // Single-lag (jitterTolerant = false): best of the tracked lag +/-1 sample over the whole window.
+        // Jitter-tolerant: the comparisons are split into chunks of about half a period, each aligned at
+        // its own best lag within kNacfJitterFrac of the tracked period (at least +/-1 sample), and the
+        // chunks' sums are pooled. Lags are searched coarse-to-fine in steps well below a quarter cycle
+        // of the lowpass edge, so a chunk's correlation peak cannot be stepped over.
+        const double jf = !jitterTolerant ? 0.0 : kNacfJitterFrac;
+        const int64_t lo = std::max<int64_t>(1, std::min(lagHi - 2, static_cast<int64_t>(std::floor(period * (1.0 - jf)))));
+        const int64_t hi = std::min(len - 2, std::max(lagHi, static_cast<int64_t>(std::ceil(period * (1.0 + jf)))));
+        const auto step = std::max<int64_t>(1, static_cast<int64_t>(std::floor(sr_ / (4.0 * kNacfLowpassHz))));
+        const int64_t usable = len - lo;
+        const int64_t chunks = !jitterTolerant ? 1 : std::max<int64_t>(1, std::lround(kNacfChunksPerPeriod * (static_cast<double>(len) / period - 1.0)));
+        Sums pooled;
+        for (int64_t k = 0; k < chunks; ++k)
+        {
+            const int64_t i0 = usable * k / chunks, i1 = usable * (k + 1) / chunks;
+            Sums best = sums(lo, i0, i1);
+            int64_t bestLag = lo;
+            for (int64_t lag = lo + step; lag <= hi; lag += step)
+            {
+                const Sums q = sums(lag, i0, i1);
+                if (q.r() > best.r())
+                {
+                    best = q;
+                    bestLag = lag;
+                }
+            }
+            const int64_t c0 = bestLag;
+            for (int64_t lag = std::max(lo, c0 - step + 1); lag <= std::min(hi, c0 + step - 1); ++lag)
+            {
+                if (lag == c0)
+                    continue;
+                const Sums q = sums(lag, i0, i1);
+                if (q.r() > best.r())
+                    best = q;
+            }
+            pooled.xy += best.xy;
+            pooled.xx += best.xx;
+            pooled.yy += best.yy;
         }
-        return best;
+        return std::max(0.0, pooled.r());
     }
 
     void detectVoicing()
@@ -411,12 +470,45 @@ private:
             {
                 lab_[f] = kVoi;
                 hz_[f] = p->hz;
-                r[f] = nacf(f, p->hz);
+                r[f] = nacf(f, p->hz, true);
                 conf_[f] = std::min(clamp01(p->confidence), clamp01(r[f]));
             }
         }
-        // Carve aperiodic stretches out of voiced runs: at a run edge any length (blurred onsets and
-        // offsets), inside a run at least kMinHoleSec (a single low frame is jitter, not a consonant).
+        // Short gaps in the tracker's voicing between voiced frames (period jitter can push its CMND
+        // over threshold for a few frames) are voiced when every frame is periodic once each period is
+        // aligned (jitter-tolerant NACF at the preceding frame's f0); a consonant is not.
+        const auto maxGap = static_cast<size_t>(std::lround(kJitterGapSec * sr_ / static_cast<double>(hop_)));
+        for (size_t f = 1; f < F;)
+        {
+            if (lab_[f] != kAper || lab_[f - 1] != kVoi)
+            {
+                ++f;
+                continue;
+            }
+            size_t g = f;
+            while (g < F && lab_[g] == kAper)
+                ++g;
+            if (g < F && lab_[g] == kVoi && g - f <= maxGap)
+            {
+                bool periodic = true;
+                for (size_t i = f; i < g && periodic; ++i)
+                {
+                    r[i] = nacf(i, hz_[f - 1], true);
+                    periodic = r[i] >= kNacfVoiced;
+                }
+                if (periodic)
+                    for (size_t i = f; i < g; ++i)
+                    {
+                        lab_[i] = kVoi;
+                        hz_[i] = hz_[f - 1];
+                        conf_[i] = r[i];
+                    }
+            }
+            f = g;
+        }
+        // Carve aperiodic stretches (jitter-tolerant NACF below kNacfVoiced) out of voiced runs: at a run
+        // edge any length (blurred onsets and offsets), inside a run at least kMinHoleSec (a single low
+        // frame is not a consonant).
         const auto minHole = static_cast<size_t>(std::max(1L, std::lround(kMinHoleSec * sr_ / static_cast<double>(hop_))));
         for (size_t f = 0; f < F;)
         {
@@ -460,7 +552,7 @@ private:
                 const auto f = static_cast<size_t>(fi);
                 if (!active_[f] || lab_[f] != kAper)
                     break;
-                const double rr = nacf(f, hz);
+                const double rr = nacf(f, hz, false);
                 if (rr < kNacfVoiced)
                     break;
                 lab_[f] = kVoi;

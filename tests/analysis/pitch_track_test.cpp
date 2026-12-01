@@ -367,3 +367,66 @@ TEST_CASE("tracker_hzAt", "[pitch]")
     CHECK(std::fabs(t.hzAt(-50) - 200.0f) < 1e-3f);                    // clamps to first
     CHECK(PitchTrack{}.hzAt(0) == 0.0f);
 }
+
+TEST_CASE("pitch_jitter_no_octave_errors", "[pitch]")
+{
+    // Rough / expressive voices reach 2-3 % period jitter (uniform per-period deviation of up to that
+    // much). In the steady part of a jittered vowel: >= 95 % of frames voiced, no voiced frame more than
+    // 300 cents from the nominal f0 (octave errors make the pitch marks skip periods), and the median
+    // error against the true f0 small. The true f0 of a jittered voice at a frame is its local mean pulse
+    // rate: the ground-truth pulses inside the tracker's analysis window (2 / minHz = 50 ms around the
+    // frame centre). Against the nominal f0 the median error is dominated by how far the window's
+    // random periods average away from it (~8 c at 110 Hz, 2 %), which no tracker can remove.
+    constexpr double kPad = 0.2, kSec = 1.0, kEdge = 0.05, kHalfWindow = 0.025;
+    for (double sr : kRates)
+        for (double f0 : {110.0, 150.0, 220.0, 330.0})
+            for (double jitter : {2.0, 3.0})
+                for (uint32_t seed : {1u, 2u, 3u})
+                {
+                    const auto buf = sig::concat({sig::silence(kPad, sr), sig::vowel(f0, kFormants, kSec, sr, jitter, seed),
+                                                  sig::silence(kPad, sr)});
+                    const auto pulses = sig::vowelPulsePositions(f0, kSec, sr, jitter, seed);
+                    const auto t = track(buf);
+                    const double pad = std::llround(kPad * sr);
+                    int frames = 0, voiced = 0, gross = 0;
+                    double worst = 0.0;
+                    std::vector<double> absErr;
+                    for (const auto& f : t.frames)
+                    {
+                        const double c = static_cast<double>(f.samplePos) - pad; // within the vowel
+                        if (c < kEdge * sr || c > (kSec - kEdge) * sr)
+                            continue;
+                        ++frames;
+                        if (!f.voiced)
+                            continue;
+                        ++voiced;
+                        const double nominal = std::fabs(cents(f.hz, f0));
+                        worst = std::max(worst, nominal);
+                        gross += nominal > 300.0 ? 1 : 0;
+                        double first = -1.0, last = -1.0;
+                        int count = 0;
+                        for (double p : pulses)
+                            if (std::fabs(p - c) <= kHalfWindow * sr)
+                            {
+                                if (count++ == 0)
+                                    first = p;
+                                last = p;
+                            }
+                        REQUIRE(count >= 2);
+                        const double localHz = sr * (count - 1) / (last - first);
+                        absErr.push_back(std::fabs(cents(f.hz, localHz)));
+                    }
+                    const double voicedFrac = frames ? static_cast<double>(voiced) / frames : 0.0;
+                    const double med = median(absErr);
+                    const std::string label = "jitter f=" + std::to_string(int(f0)) + " j=" + std::to_string(int(jitter)) +
+                                              " seed=" + std::to_string(seed);
+                    metric(label + " voicedFrac", sr, voicedFrac);
+                    metric(label + " medAbsCents(local)", sr, med);
+                    metric(label + " worstCents(nominal)", sr, worst);
+                    CAPTURE(sr, f0, jitter, seed, frames, voiced, gross, worst, med);
+                    REQUIRE(frames > 100);
+                    CHECK(voicedFrac >= 0.95);
+                    CHECK(gross == 0);
+                    CHECK(med < (jitter < 2.5 ? 5.0 : 10.0));
+                }
+}

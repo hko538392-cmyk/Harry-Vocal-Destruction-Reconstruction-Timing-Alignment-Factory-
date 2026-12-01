@@ -47,9 +47,11 @@ using SampleFetch = std::function<void(int64_t localIndex, size_t count, float* 
 /// 1. activity: 10 ms energy against a silence threshold with hysteresis; silent gaps shorter than a
 ///    fry period are bridged;
 /// 2. voicing: the tracker's `voiced` frames inside active audio, each re-checked by a short-window
-///    normalised autocorrelation (lowpassed input) at its f0: aperiodic stretches are carved out (the
-///    tracker's 50 ms window bridges bursts < ~30 ms and blurs onsets ~25 ms) and run edges extended
-///    into periodic frames the tracker missed; voiced frames below 60 Hz are Creak;
+///    normalised autocorrelation (lowpassed input) at its f0, aligned period by period so period
+///    jitter does not read as aperiodicity: gaps of up to 30 ms in the tracker's voicing that are
+///    periodic on that measure are filled, aperiodic stretches are carved out (the tracker's 50 ms
+///    window bridges bursts < ~30 ms and blurs onsets ~25 ms), and run edges are extended into frames
+///    the tracker missed that are periodic at a single lag; voiced frames below 60 Hz are Creak;
 /// 3. each remaining aperiodic run touching voiced audio that is a sub-60 Hz pulse train is Creak; a
 ///    stretch between two voiced runs that fails that test is still Creak when it holds low-rate
 ///    (20-90 Hz), sharp-onset pulses as loud as its neighbours (conservative: irregular, shimmery or

@@ -444,3 +444,38 @@ TEST_CASE("segments_fricative_between_vowels_unvoiced", "[segments]")
                 CHECK(allIn(segs, sr, 0.0, 0.94, [](SegmentClass c) { return c != SegmentClass::Creak; }));
             }
 }
+
+TEST_CASE("segments_jitter_stays_voiced", "[segments]")
+{
+    // A steady vowel with 2-3 % period jitter (rough / expressive voice) is one note: >= 95 % of its
+    // steady part Voiced (or Creak), nothing Unvoiced, Breath or Silence (an Unvoiced hole would leave a
+    // stretch of the note unshifted, design #1).
+    constexpr double kPad = 0.2, kSec = 1.0, kEdge = 0.05;
+    for (double sr : kRates)
+        for (double f0 : {110.0, 150.0, 220.0, 330.0})
+            for (double jitter : {2.0, 3.0})
+                for (uint32_t seed : {1u, 2u, 3u})
+                {
+                    const auto buf = sig::concat({sig::silence(kPad, sr), sig::vowel(f0, kFormants, kSec, sr, jitter, seed),
+                                                  sig::silence(kPad, sr)});
+                    const auto segs = classify(buf);
+                    checkWellFormed(segs, 0, static_cast<int64_t>(buf.frames()));
+                    const int64_t a = at(kPad + kEdge, sr), b = at(kPad + kSec - kEdge, sr);
+                    int64_t shifted = 0;
+                    for (const auto& g : segs)
+                    {
+                        const int64_t lo = std::max(g.start, a), hi = std::min(g.end, b);
+                        if (hi > lo && (g.cls == SegmentClass::Voiced || g.cls == SegmentClass::Creak))
+                            shifted += hi - lo;
+                    }
+                    const double frac = static_cast<double>(shifted) / static_cast<double>(b - a);
+                    metric("jitter f=" + std::to_string(int(f0)) + " j=" + std::to_string(int(jitter)) + " seed=" +
+                               std::to_string(seed) + " shiftedFrac",
+                           sr, frac);
+                    CAPTURE(sr, f0, jitter, seed, frac, describe(segs, sr));
+                    CHECK(frac >= 0.95);
+                    CHECK(allIn(segs, sr, kPad + kEdge, kPad + kSec - kEdge, [](SegmentClass c) {
+                        return c == SegmentClass::Voiced || c == SegmentClass::Creak;
+                    }));
+                }
+}

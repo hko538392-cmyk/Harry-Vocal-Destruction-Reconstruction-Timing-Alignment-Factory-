@@ -20,8 +20,10 @@ AudioBuffer vibrato(double f, double depthCents, double rateHz, double sec, doub
 AudioBuffer noiseBurst(double sec, double sr, double amp, uint32_t seed, double highpassHz = 0.0);
 AudioBuffer silence(double sec, double sr);
 /// Glottal pulse train at f0 (jitterPct = per-period random deviation, %) through three 2-pole
-/// resonators (bandwidths 80/100/120 Hz); normalised to peak 0.5.
-AudioBuffer vowel(double f0, std::array<double, 3> formants, double sec, double sr, double jitterPct = 0.0);
+/// resonators (bandwidths 80/100/120 Hz); normalised to peak 0.5. `seed` (0 = the default seed) picks
+/// the jitter sequence.
+AudioBuffer vowel(double f0, std::array<double, 3> formants, double sec, double sr, double jitterPct = 0.0,
+                  uint32_t seed = 0u);
 /// Pulse positions are fractional (band-limited impulses), so f0 is exact. Impulse train whose successive amplitudes cycle through ampPattern (vocal fry / period doubling).
 AudioBuffer pulses(double f0, double sec, double sr, const std::vector<double>& ampPattern, double jitterPct = 0.0);
 /// Equal-amplitude sum of harmonics from..to of f0 (no fundamental when from >= 2); peak 0.5.
@@ -47,7 +49,7 @@ AudioBuffer fry(double sec, double sr, const FryOptions& opt);
 /// Ground truth: the exact (fractional-sample) pulse positions vowel() / pulses() place for the same
 /// f0, sec, sr and jitterPct (the impulse is centred there; the vowel's resonators are causal, so this
 /// is the glottal epoch).
-std::vector<double> vowelPulsePositions(double f0, double sec, double sr, double jitterPct = 0.0);
+std::vector<double> vowelPulsePositions(double f0, double sec, double sr, double jitterPct = 0.0, uint32_t seed = 0u);
 std::vector<double> pulsesPulsePositions(double f0, double sec, double sr, double jitterPct = 0.0);
 /// silence .3, vowel, noise burst, vowel, silence .3 (shared fixture).
 AudioBuffer basicSequence(double sr);
