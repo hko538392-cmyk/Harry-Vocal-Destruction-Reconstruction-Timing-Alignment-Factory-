@@ -85,6 +85,27 @@ double estimateF0(const std::vector<float>& x, double sr, double nominal)
     const double lag = best + 0.5 * (a - c) / (a - 2.0 * b + c);
     return K * sr / lag;
 }
+// Fractional positions of isolated band-limited impulses: local |peak| above 0.5 locates the pulse,
+// then the phase of a low-frequency DFT bin over +/-8 samples gives the sub-sample position.
+std::vector<double> pulsePositions(const std::vector<float>& x)
+{
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double w = 2.0 * kPi * 0.05;
+    std::vector<double> out;
+    for (size_t i = 9; i + 9 < x.size(); ++i)
+    {
+        if (std::fabs(x[i]) < 0.5f || std::fabs(x[i]) < std::fabs(x[i - 1]) || std::fabs(x[i]) <= std::fabs(x[i + 1]))
+            continue;
+        double re = 0.0, im = 0.0;
+        for (int k = -8; k <= 8; ++k)
+        {
+            re += x[static_cast<size_t>(static_cast<long>(i) + k)] * std::cos(w * k);
+            im -= x[static_cast<size_t>(static_cast<long>(i) + k)] * std::sin(w * k);
+        }
+        out.push_back(static_cast<double>(i) - std::atan2(im, re) / w);
+    }
+    return out;
+}
 double cents(double f, double ref) { return 1200.0 * std::log2(f / ref); }
 } // namespace
 
@@ -98,6 +119,19 @@ TEST_CASE("signals_f0_accurate_fractional_period", "[io][signals]")
             CHECK(std::fabs(cents(estimateF0(v.data[0], sr, f), f)) < 1.0);
             const auto p = pulses(f, 1.0, sr, {1.0});
             CHECK(std::fabs(cents(estimateF0(p.data[0], sr, f), f)) < 1.0);
+
+            // Per-period spacing: every successive pulse interval must be within 1 cent of sr/f.
+            const auto pos = pulsePositions(p.data[0]);
+            REQUIRE(pos.size() > 10);
+            double sum = 0.0, maxDev = 0.0;
+            for (size_t i = 1; i < pos.size(); ++i)
+            {
+                const double dev = std::fabs(cents(sr / (pos[i] - pos[i - 1]), f));
+                sum += dev;
+                maxDev = std::max(maxDev, dev);
+            }
+            CHECK(sum / static_cast<double>(pos.size() - 1) < 1.0);
+            CHECK(maxDev < 1.0);
         }
 }
 
