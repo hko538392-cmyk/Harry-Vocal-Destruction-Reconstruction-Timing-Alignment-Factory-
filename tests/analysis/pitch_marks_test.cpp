@@ -409,3 +409,70 @@ TEST_CASE("pitchmarks_deterministic", "[pitchmarks]")
     const auto quiet = sig::silence(0.5, sr);
     CHECK(analyse(quiet).pm.marks.empty());
 }
+
+TEST_CASE("pitchmarks_jitter_no_skip", "[pitchmarks]")
+{
+    // Rough voices (2-3 % period jitter): in the steady part the marks follow the glottal pulses one for
+    // one. No skipped or doubled period (consecutive marks pair with consecutive true pulses), every true
+    // pulse is marked, and the mark intervals track the true (jittered) intervals: RMS error < 2 % of
+    // the period. (The last ~20 ms before the vowel's abrupt end are excluded like its onset: there the
+    // marks can skip one period with or without this task's changes; see the task 5.5 report.)
+    constexpr double kSec = 1.0, kEdge = 0.05;
+    for (double sr : kRates)
+        for (double f0 : {110.0, 150.0, 220.0, 330.0})
+            for (double jitter : {2.0, 3.0})
+                for (uint32_t seed : {1u, 2u, 3u})
+                {
+                    const auto buf = padded(sig::vowel(f0, kFormants, kSec, sr, jitter, seed));
+                    auto truth = sig::vowelPulsePositions(f0, kSec, sr, jitter, seed);
+                    for (double& p : truth)
+                        p += static_cast<double>(padFrames(sr));
+                    const auto a = analyse(buf);
+                    CAPTURE(sr, f0, jitter, seed, a.pm.marks.size());
+                    checkAscending(a.pm);
+                    REQUIRE(a.pm.marks.size() >= 2);
+
+                    const double period = sr / f0;
+                    const double lo = static_cast<double>(padFrames(sr)) + kEdge * sr;
+                    const double hi = static_cast<double>(padFrames(sr)) + (kSec - kEdge) * sr;
+                    double se = 0.0;
+                    size_t count = 0, unpaired = 0;
+                    for (size_t k = 0; k + 1 < a.pm.marks.size(); ++k)
+                    {
+                        if (static_cast<double>(a.pm.marks[k]) < lo || static_cast<double>(a.pm.marks[k + 1]) >= hi)
+                            continue;
+                        const size_t j = nearestIndex(truth, static_cast<double>(a.pm.marks[k]));
+                        const size_t j1 = nearestIndex(truth, static_cast<double>(a.pm.marks[k + 1]));
+                        if (j1 != j + 1)
+                        {
+                            ++unpaired; // skipped or doubled period
+                            continue;
+                        }
+                        const double e = static_cast<double>(a.pm.marks[k + 1] - a.pm.marks[k]) - (truth[j1] - truth[j]);
+                        se += e * e;
+                        ++count;
+                    }
+                    const double rmsPct = 100.0 * std::sqrt(se / static_cast<double>(std::max<size_t>(1, count))) / period;
+                    // Every true pulse of the steady part has a mark within a quarter period.
+                    size_t inside = 0, marked = 0;
+                    for (double p : truth)
+                    {
+                        if (p < lo || p >= hi)
+                            continue;
+                        ++inside;
+                        const auto it = std::lower_bound(a.pm.marks.begin(), a.pm.marks.end(),
+                                                         static_cast<int64_t>(std::floor(p - period / 4)));
+                        if (it != a.pm.marks.end() && static_cast<double>(*it) <= p + period / 4)
+                            ++marked;
+                    }
+                    metric("jitter f=" + std::to_string(int(f0)) + " j=" + std::to_string(int(jitter)) + " seed=" +
+                               std::to_string(seed) + " interval rms %",
+                           sr, rmsPct);
+                    CAPTURE(rmsPct, unpaired, count, inside, marked);
+                    CHECK(count > static_cast<size_t>(0.85 * kSec * f0));
+                    CHECK(unpaired == 0);
+                    CHECK(rmsPct < 2.0);
+                    CHECK(inside > static_cast<size_t>(0.85 * kSec * f0));
+                    CHECK(marked == inside);
+                }
+}

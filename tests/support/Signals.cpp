@@ -159,11 +159,11 @@ AudioBuffer noiseBurst(double sec, double sr, double amp, uint32_t seed, double 
 
 AudioBuffer silence(double sec, double sr) { return makeMono(nFrames(sec, sr), sr); }
 
-AudioBuffer vowel(double f0, std::array<double, 3> formants, double sec, double sr, double jitterPct)
+AudioBuffer vowel(double f0, std::array<double, 3> formants, double sec, double sr, double jitterPct, uint32_t seed)
 {
     auto b = makeMono(nFrames(sec, sr), sr);
     auto& x = b.data[0];
-    forEachPulse(f0, x.size(), sr, jitterPct, kVowelSeed, [&](double p, size_t) { addImpulse(x, p, 1.0); });
+    forEachPulse(f0, x.size(), sr, jitterPct, seed ? seed : kVowelSeed, [&](double p, size_t) { addImpulse(x, p, 1.0); });
 
     const double bw[3] = {80.0, 100.0, 120.0};
     for (int r = 0; r < 3; ++r)
@@ -194,9 +194,9 @@ std::vector<double> pulsePositions(double f0, double sec, double sr, double jitt
 }
 } // namespace
 
-std::vector<double> vowelPulsePositions(double f0, double sec, double sr, double jitterPct)
+std::vector<double> vowelPulsePositions(double f0, double sec, double sr, double jitterPct, uint32_t seed)
 {
-    return pulsePositions(f0, sec, sr, jitterPct, kVowelSeed);
+    return pulsePositions(f0, sec, sr, jitterPct, seed ? seed : kVowelSeed);
 }
 
 std::vector<double> pulsesPulsePositions(double f0, double sec, double sr, double jitterPct)

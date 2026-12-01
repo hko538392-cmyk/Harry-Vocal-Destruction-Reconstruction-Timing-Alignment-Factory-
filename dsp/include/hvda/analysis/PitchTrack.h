@@ -24,9 +24,12 @@ struct PitchTrackerConfig
     float minHz = 40.f;
     float maxHz = 1400.f;
     int hopSamples = 0; ///< 0 -> round(5 ms * sampleRate)
-    /// Mean of the voicing decision: frames whose best CMND dip is above this are unvoiced (with
-    /// Viterbi hysteresis), and a dip below it makes every integer multiple of its lag a suspected
-    /// sub-octave.
+    /// Base of the voicing decision: a frame is voiced when some CMND dip lies below its lag's
+    /// threshold (with Viterbi hysteresis), and such a dip makes every integer multiple of its lag a
+    /// suspected sub-octave. The threshold is this value for f0 >= 250 Hz and rises with the period
+    /// below that (period jitter is a fraction of the period, so it lifts the CMND of long periods
+    /// more), up to 0.6 at ~125-100 Hz, tapering back to this value at 60 Hz (fry is left to the
+    /// segment classifier); a dip at 2-4x the lag of an equal-or-better dip keeps that dip's threshold.
     float voicingThreshold = 0.15f;
     /// Extra frames decoded (and discarded) either side of the requested range so that sub-range
     /// results equal whole-file results.
@@ -48,8 +51,10 @@ struct PitchTrack
 /// pYIN-lite f0 tracker: per frame, the YIN cumulative-mean-normalised difference (CMND) over a
 /// 2 * (sr / minHz) sample window (FFT autocorrelation, overlap-normalised so every lag is centred on
 /// the frame), parabolic-interpolated CMND dips as candidates (integer-multiple lags of a dip below
-/// voicingThreshold are penalised as sub-octaves), then Viterbi over candidates + an unvoiced state
-/// with an octave-jump (cents-proportional) transition penalty. Each frame is band-limited from zero
+/// its lag's voicing threshold are penalised as sub-octaves), then Viterbi over candidates + an unvoiced
+/// twin of each candidate (which keeps that candidate's pitch, so a pitch jump across a short unvoiced
+/// stretch costs the same as a voiced one) + a plain unvoiced state for frames without candidates, with
+/// an octave-jump (cents-proportional) transition penalty. Each frame is band-limited from zero
 /// state over a fixed 50 ms pre-roll (4th-order Butterworth highpass at minHz: removes DC / rumble;
 /// 4th-order Butterworth lowpass at 4 kHz: makes integer-lag sampling accurate at any sample rate),
 /// so a frame's result depends only on the source samples around it, bit for bit.

@@ -17,11 +17,35 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr int kMaxCandidates = 8;           ///< CMND dips kept per frame (after penalties)
 constexpr double kCandidateCeiling = 1.0;   ///< dips with CMND above this are ignored
 constexpr double kDipWeight = 20.0;         ///< emission cost per unit CMND
-constexpr double kSubOctavePenalty = 4.0;   ///< cost for a lag that is an integer multiple of a good dip
+/// Cost for a lag that is an integer multiple of a good (sub-threshold) dip: kDipWeight *
+/// kJitterThresholdCap, so a multiple never beats a sub-threshold dip on emission alone. With period
+/// jitter the 2T dip can read far lower than a still sub-threshold T dip (alternating long/short periods:
+/// measured 0.03 vs 0.50 at 110 Hz, 3 % jitter); the old 4.0 let such stretches go an octave low.
+constexpr double kSubOctavePenalty = 12.0;
 constexpr double kSubOctaveTolCents = 50.0; ///< "integer multiple" tolerance
 constexpr double kJumpWeightPer100c = 2.0;  ///< transition cost per 100 cents (octave jump = 24)
 constexpr double kJumpCapCents = 2400.0;    ///< jumps larger than this cost the same
 constexpr double kVoicingSwitchCost = 4.0;  ///< voiced <-> unvoiced transition
+/// Jitter-tolerant voicing threshold. Period jitter is a fixed fraction of the period, so its timing
+/// misalignment, and the CMND it causes at the formant frequencies, grows with the period: measured
+/// true-period CMND at 3 % jitter (synthetic vowel, F1 700 Hz) p95 0.12 at 220 Hz, 0.25 at 150 Hz,
+/// 0.44 at 110 Hz (single frames to 0.68), against voicingThreshold 0.15. The threshold at a lag is
+/// voicingThreshold * (lag / kJitterRefLagSec)^2 (never below voicingThreshold), capped at
+/// kJitterThresholdCap: below every noise frame measured (white, 300 Hz- and 4 kHz-highpassed noise at
+/// 44.1/96 kHz: minimum CMND 0.71, median 0.80-0.84).
+constexpr double kJitterRefLagSec = 0.004;
+constexpr double kJitterThresholdCap = 0.6;
+/// Below kJitterFullHz the allowance tapers (linear in log f) back to voicingThreshold at kJitterZeroHz:
+/// sub-60 Hz phonation is fry, recognised by the segmenter from its pulses. Strongly jittered fry (30-45 %)
+/// otherwise tracks as a pitch hopping between ~43 and ~65 Hz and splits into Voiced / Creak / Unvoiced
+/// fragments.
+constexpr double kJitterFullHz = 100.0;
+constexpr double kJitterZeroHz = 60.0;
+/// A dip at 2..kDivisorMaxMultiple times the lag of an equal-or-better dip is that dip's sub-harmonic
+/// and inherits its (stricter) threshold, so a long-lag threshold never voices a decaying vowel's or a
+/// consonant's sub-harmonic dip. Larger multiples are left alone: formant-ringing dips (F1 at 5-8 f0 for
+/// low voices) would coincide with the true period.
+constexpr double kDivisorMaxMultiple = 4.0;
 constexpr double kSilenceMeanSquare = 1e-12; ///< frames below -120 dB RMS have no candidates
 constexpr double kPrerollSec = 0.05;        ///< filter pre-roll before each frame's window
 /// Analysis lowpass (4th-order Butterworth). The difference function is sampled at integer lags; with
@@ -126,6 +150,7 @@ struct Candidate
 {
     float hz = 0.0f;
     float cmnd = 1.0f;
+    float threshold = 0.0f; ///< voicing threshold at this candidate's lag
     double cost = 0.0; ///< emission cost
 };
 
@@ -286,13 +311,31 @@ private:
             double cshift = cden > 0.0 ? 0.5 * (a - c) / cden : 0.0;
             cshift = std::clamp(cshift, -0.5, 0.5);
             const double value = std::max(0.0, b - 0.25 * (a - c) * cshift);
-            dips_.push_back({tau + shift, value});
+            dips_.push_back({tau + shift, value, 0.0});
         }
 
-        // Dips below the voicing threshold mark their integer multiples as suspected sub-octaves.
+        // Voicing threshold per dip: its lag's (jitter-tolerant) threshold, but a dip at a small integer
+        // multiple of an equal-or-better dip is that dip's sub-harmonic, not evidence of a long jittered
+        // period, and inherits its (stricter) threshold.
+        for (size_t i = 0; i < dips_.size(); ++i)
+        {
+            Dip& d = dips_[i];
+            d.threshold = thresholdAt(d.lag);
+            for (size_t k = 0; k < i; ++k) // dips_ is ascending in lag
+            {
+                const Dip& g = dips_[k];
+                const double ratio = d.lag / g.lag;
+                const double m = std::round(ratio);
+                if (m >= 2.0 && m <= kDivisorMaxMultiple && g.value <= d.value &&
+                    std::fabs(1200.0 * std::log2(ratio / m)) < kSubOctaveTolCents)
+                    d.threshold = std::min(d.threshold, g.threshold);
+            }
+        }
+
+        // Dips below their voicing threshold mark their integer multiples as suspected sub-octaves.
         good_.clear();
         for (const auto& d : dips_)
-            if (d.value < cfg_.voicingThreshold)
+            if (d.value < d.threshold)
                 good_.push_back(d.lag);
 
         int count = 0;
@@ -314,6 +357,7 @@ private:
             Candidate cand;
             cand.hz = static_cast<float>(sr_ / d.lag);
             cand.cmnd = static_cast<float>(d.value);
+            cand.threshold = static_cast<float>(d.threshold);
             cand.cost = kDipWeight * d.value + (subOctave ? kSubOctavePenalty : 0.0);
             // Keep the kMaxCandidates cheapest, sorted by cost (insertion; ties keep the smaller lag).
             int pos = count;
@@ -330,10 +374,25 @@ private:
         return count;
     }
 
+    /// Jitter-tolerant voicing threshold at a lag (see kJitterRefLagSec, kJitterFullHz).
+    double thresholdAt(double lag) const
+    {
+        const double vt = cfg_.voicingThreshold;
+        const double r = lag / (kJitterRefLagSec * sr_);
+        const double full = std::max(vt, std::min(kJitterThresholdCap, vt * r * r));
+        const double hz = sr_ / lag;
+        if (hz >= kJitterFullHz)
+            return full;
+        if (hz <= kJitterZeroHz)
+            return vt;
+        return vt + (full - vt) * std::log(hz / kJitterZeroHz) / std::log(kJitterFullHz / kJitterZeroHz);
+    }
+
     struct Dip
     {
         double lag;
         double value;
+        double threshold;
     };
 
     const float* x_;
@@ -444,41 +503,60 @@ PitchTrack trackPitch(const float* mono, size_t n, double sr, const PitchTracker
         j = jb + 1;
     }
 
-    // Viterbi over {candidates..., unvoiced}; state index kMaxCandidates is unvoiced.
-    constexpr int S = kMaxCandidates + 1;
+    // Viterbi. States per frame: K = kMaxCandidates voiced candidates, an unvoiced twin of each
+    // candidate (unvoiced, but remembering that candidate's pitch, as in pYIN: a pitch change across
+    // a short unvoiced stretch costs the same jump as a voiced one, so the path cannot dodge an octave
+    // jump by passing through "unvoiced"), and a plain unvoiced state for frames with no candidates
+    // (silence: pitch memory resets).
+    constexpr int K = kMaxCandidates;
+    constexpr int S = 2 * K + 1;
+    constexpr int kPlain = 2 * K;
     constexpr double kInf = std::numeric_limits<double>::infinity();
     const double unvoicedCost = kDipWeight * cfg.voicingThreshold;
+    // Unvoiced emission: the cheapest candidate's cost plus kDipWeight times the largest (threshold -
+    // CMND) margin over the frame's candidates. Voicing is therefore decided by whether some candidate
+    // lies below its own lag's threshold (Viterbi hysteresis aside), independently of which candidate
+    // the path picks; with one threshold for all lags this equals the old constant
+    // kDipWeight * voicingThreshold.
+    auto unvoicedCostOf = [&](const Candidate* c, int cnt) {
+        if (cnt == 0)
+            return unvoicedCost;
+        double margin = -kInf;
+        for (int k = 0; k < cnt; ++k)
+            margin = std::max(margin, static_cast<double>(c[k].threshold) - static_cast<double>(c[k].cmnd));
+        return c[0].cost + kDipWeight * margin;
+    };
+    auto exists = [](int s, int cnt) { return s == kPlain ? cnt == 0 : (s % K) < cnt; };
     std::vector<double> cost(S, kInf), next(S, kInf);
     std::vector<int8_t> back(frameCount * S, -1);
     for (size_t f = 0; f < frameCount; ++f)
     {
-        const Candidate* c = &cands[f * kMaxCandidates];
+        const Candidate* c = &cands[f * K];
         const int cnt = counts[f];
+        const double unvoicedEmit = unvoicedCostOf(c, cnt);
         std::fill(next.begin(), next.end(), kInf);
         for (int s = 0; s < S; ++s)
         {
-            if (s < kMaxCandidates && s >= cnt)
+            if (!exists(s, cnt))
                 continue;
-            const bool voiced = s < kMaxCandidates;
-            const double emit = voiced ? c[s].cost : unvoicedCost;
+            const bool voiced = s < K;
+            const double emit = voiced ? c[s].cost : (s == kPlain ? unvoicedCost : unvoicedEmit);
             if (f == 0)
             {
                 next[s] = emit;
                 continue;
             }
-            const Candidate* pc = &cands[(f - 1) * kMaxCandidates];
+            const Candidate* pc = &cands[(f - 1) * K];
             double best = kInf;
             int arg = -1;
             for (int p = 0; p < S; ++p)
             {
                 if (cost[p] == kInf)
                     continue;
-                const bool pv = p < kMaxCandidates;
-                double t = 0.0;
-                if (pv && voiced)
-                    t = transitionCost(pc[p].hz, c[s].hz);
-                else if (pv != voiced)
-                    t = kVoicingSwitchCost;
+                const bool pv = p < K;
+                double t = pv != voiced ? kVoicingSwitchCost : 0.0;
+                if (p != kPlain && s != kPlain)
+                    t += transitionCost(pc[p % K].hz, c[s % K].hz);
                 const double v = cost[p] + t;
                 if (v < best)
                 {
