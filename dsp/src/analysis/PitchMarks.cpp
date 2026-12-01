@@ -401,38 +401,46 @@ std::vector<int64_t> viterbi(const std::vector<Candidate>& c, const PeriodTrack&
     return marks;
 }
 
-/// Whether the residual envelope has one clear pulse per period at the marks: medians over the marks
-/// of the crest factor (envelope at the mark / RMS of the envelope over the surrounding period) and of
-/// that crest relative to an ideal pulse's (an envelope-wide pulse in a period T has crest about
-/// sqrt(T / width), so short periods are not penalised).
-bool pulsed(const std::vector<double>& env, int64_t spanStart, const std::vector<int64_t>& marks, const PeriodTrack& pt,
-            double sr)
+/// Evidence that the residual envelope has one clear pulse per period, gathered per mark: the crest
+/// factor (envelope at the mark / RMS of the envelope over the surrounding period) and that crest
+/// relative to an ideal pulse's (an envelope-wide pulse in a period T has crest about sqrt(T / width),
+/// so short periods are not penalised).
+struct PulseEvidence
 {
-    if (marks.empty())
-        return false;
-    const double width = static_cast<double>(2 * std::max<int64_t>(1, std::llround(kEnvelopeHalfSec * sr)) + 1);
     std::vector<double> crest, clarity;
-    const auto n = static_cast<int64_t>(env.size());
-    for (int64_t m : marks)
+
+    void add(const std::vector<double>& env, int64_t spanStart, const std::vector<int64_t>& marks, const PeriodTrack& pt,
+             double sr)
     {
-        const double t = pt.at(m);
-        const auto half = std::max<int64_t>(1, std::llround(0.5 * t));
-        const int64_t a = std::max<int64_t>(0, m - spanStart - half), b = std::min(n, m - spanStart + half);
-        double e = 0.0;
-        for (int64_t i = a; i < b; ++i)
-            e += env[static_cast<size_t>(i)] * env[static_cast<size_t>(i)];
-        const double rms = std::sqrt(e / static_cast<double>(std::max<int64_t>(1, b - a)));
-        const double c = rms > 0.0 ? env[static_cast<size_t>(m - spanStart)] / rms : 0.0;
-        crest.push_back(c);
-        clarity.push_back(c / std::sqrt(std::max(1.0, t / width)));
+        const double width = static_cast<double>(2 * std::max<int64_t>(1, std::llround(kEnvelopeHalfSec * sr)) + 1);
+        const auto n = static_cast<int64_t>(env.size());
+        for (int64_t m : marks)
+        {
+            const double t = pt.at(m);
+            const auto half = std::max<int64_t>(1, std::llround(0.5 * t));
+            const int64_t a = std::max<int64_t>(0, m - spanStart - half), b = std::min(n, m - spanStart + half);
+            double e = 0.0;
+            for (int64_t i = a; i < b; ++i)
+                e += env[static_cast<size_t>(i)] * env[static_cast<size_t>(i)];
+            const double rms = std::sqrt(e / static_cast<double>(std::max<int64_t>(1, b - a)));
+            const double c = rms > 0.0 ? env[static_cast<size_t>(m - spanStart)] / rms : 0.0;
+            crest.push_back(c);
+            clarity.push_back(c / std::sqrt(std::max(1.0, t / width)));
+        }
     }
-    const auto median = [](std::vector<double>& v) {
-        std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
-    };
-    const double mc = median(crest), ml = median(clarity);
-    return mc >= kMinCrest && ml >= kPulseClarity;
-}
+
+    /// Medians over all marks reach kMinCrest and kPulseClarity.
+    bool pulsed()
+    {
+        if (crest.empty())
+            return false;
+        const auto median = [](std::vector<double>& v) {
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        return median(crest) >= kMinCrest && median(clarity) >= kPulseClarity;
+    }
+};
 
 /// Creak: the creak's own (low-rate, irregular) pulses, independent of the tracker: residual-envelope
 /// peaks of at least kCreakRel of the local maximum, strongest first, at least 1 / kCreakMaxHz apart.
@@ -457,18 +465,21 @@ std::vector<int64_t> creakMarks(const std::vector<double>& s, int64_t spanStart,
     return {kept.begin(), kept.end()};
 }
 
-/// Voiced segment: Viterbi over residual-envelope peaks; if the residual is not clearly pulsed, Viterbi
-/// over the peaks of the band-limited fundamental (sign-normalised per run) instead.
-std::vector<int64_t> voicedMarks(const Span& sp, const std::vector<double>& env, double sign, const PeriodTrack& pt,
-                                 int64_t lo, int64_t hi, double sr)
+/// Normalisation window one (longest) period wide: every period's strongest peak scores ~1, so a loud
+/// transient cannot suppress the genuine pulses of its neighbouring periods.
+int64_t normHalf(const PeriodTrack& pt) { return std::max<int64_t>(1, std::llround(0.5 * pt.maxPeriod)); }
+
+/// Voiced segment, glottal mode: Viterbi over residual-envelope peaks.
+std::vector<int64_t> residualMarks(const Span& sp, const std::vector<double>& env, const PeriodTrack& pt, int64_t lo,
+                                   int64_t hi)
 {
-    // Normalisation window one (longest) period wide: every period's strongest peak scores ~1, so a
-    // loud transient cannot suppress the genuine pulses of its neighbouring periods.
-    const auto half = std::max<int64_t>(1, std::llround(0.5 * pt.maxPeriod));
-    auto marks = viterbi(peaks(env, sp.start, lo, hi, half, kCandidateFloor), pt, lo, hi);
-    if (pulsed(env, sp.start, marks, pt, sr))
-        return marks;
-    // No clear excitation pulse: one mark per cycle of the band-limited fundamental.
+    return viterbi(peaks(env, sp.start, lo, hi, normHalf(pt), kCandidateFloor), pt, lo, hi);
+}
+
+/// Voiced segment, fallback mode (residual not pulsed): Viterbi over the peaks of the band-limited
+/// fundamental, sign-normalised per run: one mark per cycle at a constant phase.
+std::vector<int64_t> fundamentalMarks(const Span& sp, double sign, const PeriodTrack& pt, int64_t lo, int64_t hi, double sr)
+{
     std::vector<double> y = sp.x;
     const double nyq = 0.45 * sr;
     zeroPhaseBiquad(y, sr, std::min(nyq, kLowpassFactor * sr / pt.minPeriod), false);
@@ -478,7 +489,7 @@ std::vector<int64_t> voicedMarks(const Span& sp, const std::vector<double>& env,
     // A smooth fundamental changes amplitude slowly from cycle to cycle: a cycle far weaker than its
     // neighbours is filter ringing at an onset/offset, not a period.
     const auto floorHalf = std::max<int64_t>(1, std::llround(kFallbackFloorPeriods * pt.maxPeriod));
-    return viterbi(peaks(y, sp.start, lo, hi, half, kFallbackFloor, floorHalf), pt, lo, hi);
+    return viterbi(peaks(y, sp.start, lo, hi, normHalf(pt), kFallbackFloor, floorHalf), pt, lo, hi);
 }
 
 /// Appends marks, dropping a new first mark that lands closer than kJoinFraction of a period to the
@@ -543,17 +554,46 @@ PitchMarks findPitchMarks(const float* mono, size_t n, double sr, const PitchTra
             const double sign = m3 < 0.0 ? -1.0 : 1.0;
             const std::vector<double> env = envelope(sp.residual, sr);
 
+            // Glottal (residual) marks for every segment of the run first.
+            struct Part
+            {
+                int64_t lo, hi;
+                PeriodTrack pt; ///< valid: tracker-guided Voiced; else pulse-picked (Creak)
+                std::vector<int64_t> marks;
+            };
+            std::vector<Part> parts;
+            PulseEvidence evidence;
             for (size_t g = s; g < e; ++g)
             {
-                const int64_t lo = std::clamp<int64_t>(segments[g].start, 0, total);
-                const int64_t hi = std::clamp<int64_t>(segments[g].end, 0, total);
-                if (hi <= lo)
+                Part part;
+                part.lo = std::clamp<int64_t>(segments[g].start, 0, total);
+                part.hi = std::clamp<int64_t>(segments[g].end, 0, total);
+                if (part.hi <= part.lo)
                     continue;
-                PeriodTrack pt;
                 if (segments[g].cls == SegmentClass::Voiced)
-                    pt = periodTrack(track, sr, lo, hi);
-                append(result.marks, pt.valid() ? voicedMarks(sp, env, sign, pt, lo, hi, sr)
-                                                : creakMarks(env, sp.start, lo, hi, sr));
+                    part.pt = periodTrack(track, sr, part.lo, part.hi);
+                if (part.pt.valid())
+                {
+                    part.marks = residualMarks(sp, env, part.pt, part.lo, part.hi);
+                    evidence.add(env, sp.start, part.marks, part.pt, sr);
+                }
+                else
+                {
+                    part.marks = creakMarks(env, sp.start, part.lo, part.hi, sr);
+                }
+                parts.push_back(std::move(part));
+            }
+            // One marking mode per run, chosen from the evidence of all its Voiced segments together, so
+            // two Voiced segments of a run never use different conventions. Creak keeps its own pulses
+            // either way. (Forcing glottal marks on a non-pulsed Voiced segment next to creak was
+            // tried and rejected: in breathy voice the per-period residual peak wanders by up to half
+            // a period, which is far worse for PSOLA than one bounded phase step at the join.)
+            const bool glottal = evidence.pulsed();
+            for (auto& part : parts)
+            {
+                if (!glottal && part.pt.valid())
+                    part.marks = fundamentalMarks(sp, sign, part.pt, part.lo, part.hi, sr);
+                append(result.marks, part.marks);
             }
         }
         s = e;

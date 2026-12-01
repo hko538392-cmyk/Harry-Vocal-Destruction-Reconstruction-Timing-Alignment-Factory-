@@ -34,7 +34,8 @@ struct PitchMarks
 ///   low, absolutely and relative to an ideal pulse's, e.g. a pure sinusoid or very breathy voice),
 ///   the same Viterbi runs on the peaks of a zero-phase band-passed copy (0.5 x lowest to 1.25 x
 ///   highest f0), its sign fixed once per run (third moment of the residual): one mark per cycle at a
-///   constant phase of the fundamental, never flipping between peak and trough.
+///   constant phase of the fundamental, never flipping between peak and trough. The mode is chosen
+///   once per run from all its Voiced segments' evidence together.
 /// - Creak: the creak's own pulses (low-rate, irregular), picked from the envelope strongest-first
 ///   (at least 25% of the maximum within +/- 20 ms, at least 1/120 s apart), not the tracker's f0.
 ///   Voiced segments without any voiced tracker frame are treated the same way.

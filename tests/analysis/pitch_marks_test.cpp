@@ -114,6 +114,90 @@ Shift shiftBetween(const std::vector<int64_t>& ref, const std::vector<int64_t>& 
     s.spread = hi - lo;
     return s;
 }
+/// vowel(220) -> 45 Hz fry (10% jitter) -> vowel(220), each vowel optionally breathy (white noise at
+/// noiseDb1 / noiseDb2 relative to the vowel's RMS; <= -150 means clean). Every mark interval,
+/// including the ones across the Voiced/Creak joins, must stay within +/- 50% of the local true period
+/// (the spacing of the true pulses bracketing the interval). With clean vowels (glottal marking) every
+/// mark must also sit on a true pulse, across the joins too.
+void checkJoins(double sr, double noiseDb1, double noiseDb2, const char* label, std::array<double, 3> formants = kFormants)
+{
+    const double vSec = 0.4, fSec = 0.3, vHz = 220.0, fryHz = 45.0, jitter = 10.0;
+    auto vowelPart = [&](uint32_t seed, double noiseDb) {
+        auto v = sig::vowel(vHz, formants, vSec, sr);
+        if (noiseDb > -150.0)
+        {
+            double e = 0.0;
+            for (float x : v.data[0])
+                e += static_cast<double>(x) * x;
+            const double rms = std::sqrt(e / static_cast<double>(v.frames()));
+            const auto noise = sig::noiseBurst(vSec, sr, rms * std::pow(10.0, noiseDb / 20.0) * std::sqrt(3.0), seed);
+            for (size_t i = 0; i < v.frames(); ++i)
+                v.data[0][i] += noise.data[0][i];
+        }
+        return v;
+    };
+    const auto buf = sig::concat({vowelPart(3u, noiseDb1), sig::pulses(fryHz, fSec, sr, {0.5}, jitter), vowelPart(4u, noiseDb2)});
+    const double off1 = static_cast<double>(std::llround(vSec * sr));
+    const double off2 = off1 + static_cast<double>(std::llround(fSec * sr));
+    std::vector<double> truth;
+    const double minSpacing = 0.25 * sr / vHz; // pulses this close across a splice are one epoch
+    const auto add = [&](const std::vector<double>& ps, double off) {
+        for (double p : ps)
+            if (truth.empty() || p + off - truth.back() >= minSpacing)
+                truth.push_back(p + off);
+    };
+    add(sig::vowelPulsePositions(vHz, vSec, sr), 0.0);
+    add(sig::pulsesPulsePositions(fryHz, fSec, sr, jitter), off1);
+    add(sig::vowelPulsePositions(vHz, vSec, sr), off2);
+
+    const auto a = analyse(buf);
+    CAPTURE(label, sr, a.pm.marks.size());
+    checkAscending(a.pm);
+    REQUIRE(a.pm.marks.size() >= 2);
+    // The fry region holds marks, so the run really spans the joins.
+    CHECK(std::count_if(a.pm.marks.begin(), a.pm.marks.end(), [&](int64_t m) {
+              return static_cast<double>(m) > off1 + 0.05 * sr && static_cast<double>(m) < off2 - 0.05 * sr;
+          }) >= 8);
+    double worst = 0.0;
+    for (size_t k = 0; k + 1 < a.pm.marks.size(); ++k)
+    {
+        const double m0 = static_cast<double>(a.pm.marks[k]), m1 = static_cast<double>(a.pm.marks[k + 1]);
+        const double mid = 0.5 * (m0 + m1);
+        auto it = std::upper_bound(truth.begin(), truth.end(), mid);
+        if (it == truth.begin() || it == truth.end())
+            continue; // outside the pulse train
+        const double period = *it - *(it - 1);
+        const double dev = std::fabs((m1 - m0) - period) / period;
+        worst = std::max(worst, dev);
+        CAPTURE(k, a.pm.marks[k], a.pm.marks[k + 1], period);
+        CHECK(dev <= 0.5);
+    }
+    metric(std::string("joins worst interval deviation % ") + label, sr, 100.0 * worst);
+    // The intervals across both joins were actually checked (marks on both sides of each join).
+    for (double join : {off1, off2})
+        CHECK(std::adjacent_find(a.pm.marks.begin(), a.pm.marks.end(), [&](int64_t x, int64_t y) {
+                  return static_cast<double>(x) < join && static_cast<double>(y) >= join;
+              }) != a.pm.marks.end());
+    if (noiseDb1 > -150.0 || noiseDb2 > -150.0)
+        return;
+    // One marking convention across the whole run: the fry's marks are its glottal pulses, so the
+    // vowels' marks must sit on their glottal pulses too (a constant-phase-of-f0 fallback in the
+    // vowels would put them an arbitrary fraction of a period off, i.e. a phase jump at each join).
+    const double tol = 0.15 * sr / vHz;
+    double worstOff = 0.0;
+    const double edge = sr / vHz; // the buffer's own ends (abrupt cuts) are not joins
+    for (int64_t m : a.pm.marks)
+    {
+        if (static_cast<double>(m) < edge || static_cast<double>(m) >= static_cast<double>(buf.frames()) - edge)
+            continue;
+        const double p = truth[nearestIndex(truth, static_cast<double>(m))];
+        const double off = std::fabs(static_cast<double>(m) - p);
+        worstOff = std::max(worstOff, off);
+        CAPTURE(m, p);
+        CHECK(off <= tol);
+    }
+    metric(std::string("joins worst mark-to-pulse offset (samples) ") + label, sr, worstOff);
+}
 } // namespace
 
 TEST_CASE("pitchmarks_interval_consistency", "[pitchmarks]")
@@ -293,6 +377,21 @@ TEST_CASE("pitchmarks_creak_uses_own_pulses", "[pitchmarks]")
         CHECK(pulsesInside >= 10);
         CHECK(hit == pulsesInside);
         CHECK(offPulse == 0);
+    }
+}
+
+TEST_CASE("pitchmarks_joins_vowel_fry_vowel", "[pitchmarks]")
+{
+    for (double sr : kRates)
+    {
+        checkJoins(sr, -200.0, -200.0, "clean");
+        // Breathy vowels: the residual alone is not "pulsed", so the vowels take the fundamental-phase
+        // fallback while the fry keeps its glottal pulses.
+        checkJoins(sr, -12.0, -12.0, "breathy");
+        // ... with a vowel whose fundamental peaks ~0.2 period away from its glottal pulse.
+        checkJoins(sr, -12.0, -12.0, "breathy u", {250.0, 600.0, 2400.0});
+        // Mixed run: one marking mode for the whole run.
+        checkJoins(sr, -200.0, -12.0, "clean-then-breathy u", {250.0, 600.0, 2400.0});
     }
 }
 
