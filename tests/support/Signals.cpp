@@ -193,6 +193,47 @@ AudioBuffer pulses(double f0, double sec, double sr, const std::vector<double>& 
     return b;
 }
 
+AudioBuffer fry(double sec, double sr, const FryOptions& opt)
+{
+    auto b = makeMono(nFrames(sec, sr), sr);
+    auto& x = b.data[0];
+    Rng shimmer(opt.seed * 2654435761u + 1u);
+    forEachPulse(opt.meanHz, x.size(), sr, opt.jitterPct, opt.seed,
+                 [&](double p, size_t) { addImpulse(x, p, 1.0 + (opt.shimmerPct / 100.0) * shimmer.uni()); });
+    if (opt.formantFiltered)
+    {
+        const double formants[3] = {700.0, 1200.0, 2600.0};
+        const double bw[3] = {80.0, 100.0, 120.0};
+        for (int r = 0; r < 3; ++r)
+        {
+            const double rad = std::exp(-kPi * bw[r] / sr);
+            const double a1 = 2.0 * rad * std::cos(2.0 * kPi * formants[r] / sr);
+            const double a2 = -rad * rad;
+            double y1 = 0.0, y2 = 0.0;
+            for (auto& s : x)
+            {
+                const double y = static_cast<double>(s) + a1 * y1 + a2 * y2;
+                y2 = y1;
+                y1 = y;
+                s = static_cast<float>(y);
+            }
+        }
+    }
+    if (opt.aspirationDb > -150.0)
+    {
+        double e = 0.0;
+        for (float s : x)
+            e += static_cast<double>(s) * s;
+        const double rms = std::sqrt(e / static_cast<double>(std::max<size_t>(1, x.size())));
+        const double amp = rms * std::pow(10.0, opt.aspirationDb / 20.0) * std::sqrt(3.0); // uniform noise
+        Rng noise(opt.seed ^ 0xA5A5A5A5u);
+        for (auto& s : x)
+            s += static_cast<float>(amp * noise.uni());
+    }
+    normalizeTo(x, static_cast<float>(opt.peak));
+    return b;
+}
+
 AudioBuffer harmonics(double f0, int from, int to, double sec, double sr)
 {
     auto b = makeMono(nFrames(sec, sr), sr);

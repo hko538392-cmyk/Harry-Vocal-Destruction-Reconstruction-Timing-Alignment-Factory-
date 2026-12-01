@@ -12,8 +12,11 @@ namespace
 // ---- Thresholds (one-line rationale each) ---------------------------------------------------------
 /// Micro-blocks per hop: 1 ms resolution at the 5 ms default hop, fine enough for +/-10 ms boundaries.
 constexpr int kMicroPerHop = 5;
-/// Samples read either side of the range: covers frame windows, NACF windows and boundary refinement.
-constexpr double kContextSec = 0.100;
+/// Samples read either side of the classified frames (range frames plus kSegmentContextSec of label
+/// context): covers the NACF window of a 40 Hz frame (1.25 periods = 31.25 ms) plus its 3 ms lowpass
+/// pre-roll, and the 10 ms frame energy window. Label context + this + half a hop stays inside the
+/// tracker's warm-up margin (warmupHops * hop + hop = 205 ms at the defaults).
+constexpr double kReadContextSec = 0.040;
 /// Frame energy window, micro-blocks [5j-3, 5j+7) (~10 ms): short enough to see onsets, long enough
 /// to average a couple of glottal periods.
 constexpr int kEnergyMicroBefore = 3, kEnergyMicroAfter = 7;
@@ -59,6 +62,46 @@ constexpr double kPulseNmsSec = 0.006;
 constexpr int kMinCreakPulses = 4;
 /// Detected pulses must account for at least this fraction of the run at the measured rate.
 constexpr double kPulseCoverage = 0.5;
+/// Fallback for an aperiodic run with voiced audio on both sides that fails the strict pulse test
+/// (real fry is shimmery, breathy and irregular, and the strict test's 13 dB-of-the-maximum rule
+/// breaks when the run starts with a blurred vowel edge). Synthetic measurements, 2 ms energies:
+/// formant-filtered fry with 40 % jitter and aspiration noise 6 dB below the pulses gives median peak
+/// contrast >= 9x the run median and pre-onset ratio <= 0.08; formant-coloured noise ("h", 30 seeds,
+/// three vowel shapes) gives contrast <= 6.6x or pre-onset ratio >= 0.13; white noise and sibilants
+/// rarely reach the peak ratio at all.
+/// A fallback pulse is a local maximum (same +/-6 ms suppression) above this multiple of the median...
+constexpr double kLoosePeakRatio = 4.0;
+/// ...the pulses' median contrast against the run median must reach this (8.5 dB)...
+constexpr double kLooseContrast = 7.0;
+/// ...and their median energy kOnsetSec before the peak must be at most this fraction of the peak
+/// (glottal pulses start abruptly; noise envelopes rise as slowly as they fall).
+constexpr double kLooseOnsetRatio = 0.12;
+constexpr double kOnsetSec = 0.003;
+/// Fallback rate window (median interval): fry runs ~20-70 Hz, and 30-45 % jitter makes the median
+/// interval read up to ~85 Hz for a 70 Hz fry; a run this irregular and this slow is not a vowel. Below
+/// 20 Hz the "pulses" of a short run are envelope bumps of noise rather than phonation.
+constexpr double kLooseMaxHz = 90.0;
+constexpr double kLooseMinHz = 20.0;
+/// Pulses must fill the run: no interval longer than this many median intervals (one missed pulse
+/// plus jitter), first-to-last spanning at least this fraction of the run.
+constexpr double kLooseMaxGap = 2.5;
+/// Fallback minimum pulse count: two intervals (a 100 ms fry at 35 Hz has only three pulses; the
+/// contrast, onset, spread and rate tests carry the burden of rejecting noise).
+constexpr int kLooseMinPulses = 3;
+constexpr double kLooseSpan = 0.6;
+/// The pulses (median peak 2 ms energy) are at most this far below the louder part of the
+/// neighbouring voice: creak is part of the note, not a faint click in a pause.
+constexpr double kLooseNeighbourDb = 35.0;
+/// The fallback stretch between two voiced runs spans tracked-voiced fragments up to this long (a
+/// shorter run is the tracker locking onto part of a fry, not the next note)...
+constexpr double kFryVoicedFragmentSec = 0.030;
+/// ...and silent gaps up to this long (quiet slow fry leaves pulse-free 10 ms windows; longer gaps are
+/// a pause, so the stretch is not inside one note).
+constexpr double kFrySilentGapSec = 0.050;
+/// Fallback creak confidence scale (the strict pulse test passes with regularity as confidence).
+constexpr double kLooseConfidence = 0.5;
+/// Neighbour level for kLooseNeighbourDb: loudest 10 ms frame within this distance inside each side.
+constexpr double kNeighbourSec = 0.030;
 /// Aperiodic energy quieter than this 10 ms RMS is Breath, louder is Unvoiced: breaths sit around
 /// -50..-35 dBFS, fricatives and bursts -30..-10. (Spectrally the two overlap, both are unshifted.)
 constexpr double kBreathMaxDb = -35.0;
@@ -145,10 +188,24 @@ public:
 
     std::vector<Segment> run()
     {
-        // Local frame j covers block [j*hop - half, j*hop - half + hop); classify the range's frames.
-        jFirst_ = floorDiv(rs_ + half_, hop_);
-        jLast_ = floorDiv(re_ - 1 + half_, hop_);
-        const int64_t ctxFrames = static_cast<int64_t>(std::ceil(kContextSec * sr_ / static_cast<double>(hop_)));
+        // Local frame j covers block [j*hop - half, j*hop - half + hop). Classify the range's frames plus
+        // every frame centred within kSegmentContextSec of the range (as far as the data and the track
+        // reach), then clip the segments to the range: labels never depend on where the range starts.
+        const int64_t jR0 = floorDiv(rs_ + half_, hop_), jR1 = floorDiv(re_ - 1 + half_, hop_);
+        const auto ctx = static_cast<int64_t>(std::ceil(kSegmentContextSec * sr_));
+        int64_t tj0 = jR0, tj1 = jR1; // local frame indices the track covers
+        if (!track_.frames.empty())
+        {
+            tj0 = floorDiv(track_.frames.front().samplePos - start_, hop_);
+            tj1 = floorDiv(track_.frames.back().samplePos - start_, hop_);
+        }
+        jFirst_ = std::max({-floorDiv(-(rs_ - ctx), hop_), std::min(jR0, tj0), int64_t{0}});
+        jLast_ = std::min({floorDiv(re_ - 1 + ctx, hop_), std::max(jR1, tj1), floorDiv(n_ - 1 + half_, hop_)});
+        jFirst_ = std::min(jFirst_, jR0);
+        jLast_ = std::max(jLast_, jR1);
+        eLo_ = std::max<int64_t>(0, jFirst_ * hop_ - half_);
+        eHi_ = std::min<int64_t>(n_, jLast_ * hop_ - half_ + hop_);
+        const int64_t ctxFrames = static_cast<int64_t>(std::ceil(kReadContextSec * sr_ / static_cast<double>(hop_)));
         kLo_ = kMicroPerHop * (jFirst_ - ctxFrames);
         const int64_t kHi = kMicroPerHop * (jLast_ + ctxFrames + 1); // exclusive
         readLo_ = std::max<int64_t>(0, microStart(kLo_));
@@ -475,6 +532,87 @@ private:
         return rate;
     }
 
+    /// 2 ms energies (sum of two micro-blocks) over frames [a, b], one per micro-block.
+    std::vector<double> twoMsEnergies(size_t a, size_t b) const
+    {
+        const int64_t k0 = std::max<int64_t>(0, kMicroPerHop * (jFirst_ + static_cast<int64_t>(a)) - kLo_);
+        const int64_t k1 = std::min<int64_t>(microCount() - 1, kMicroPerHop * (jFirst_ + static_cast<int64_t>(b) + 1) - kLo_);
+        std::vector<double> p;
+        for (int64_t k = k0; k < k1; ++k)
+            p.push_back(microE_[static_cast<size_t>(k)] + microE_[static_cast<size_t>(k + 1)]);
+        return p;
+    }
+
+    /// Conservative fry fallback for frames [a, b] (aperiodic run, voiced on both sides) that failed
+    /// pulseTrainHz: true when the run's 2 ms energy is a low-rate train of sharp-onset pulses as loud
+    /// as its neighbours. Sets `score` to the fraction of intervals within 25 % of the median.
+    bool looseFry(size_t a, size_t b, double& score) const
+    {
+        const auto p = twoMsEnergies(a, b);
+        if (p.size() < 4)
+            return false;
+        const double med = median(p);
+        const double microSec = static_cast<double>(hop_) / kMicroPerHop / sr_;
+        const auto nms = static_cast<int64_t>(std::max(1.0, std::round(kPulseNmsSec / microSec)));
+        const auto pre = static_cast<int64_t>(std::max(1.0, std::round(kOnsetSec / microSec)));
+        std::vector<double> peaks, peakE, contrast, onset;
+        const auto P = static_cast<int64_t>(p.size());
+        for (int64_t i = 0; i < P; ++i)
+        {
+            const double v = p[static_cast<size_t>(i)];
+            if (!(v > kLoosePeakRatio * med))
+                continue;
+            bool isMax = true;
+            for (int64_t d = -nms; d <= nms && isMax; ++d)
+            {
+                const int64_t q = i + d;
+                if (d == 0 || q < 0 || q >= P)
+                    continue;
+                const double w = p[static_cast<size_t>(q)];
+                isMax = d < 0 ? v > w : v >= w; // ties go to the earliest block
+            }
+            if (!isMax)
+                continue;
+            peaks.push_back(static_cast<double>(i) * microSec);
+            peakE.push_back(v);
+            contrast.push_back(med > 0.0 ? v / med : 1e9);
+            onset.push_back(i - pre >= 0 ? p[static_cast<size_t>(i - pre)] / v : 0.0);
+        }
+        if (static_cast<int>(peaks.size()) < kLooseMinPulses)
+            return false;
+        std::vector<double> iv;
+        for (size_t i = 1; i < peaks.size(); ++i)
+            iv.push_back(peaks[i] - peaks[i - 1]);
+        const double mi = median(iv);
+        const double rate = 1.0 / mi;
+        const double dur = static_cast<double>(p.size()) * microSec;
+        if (rate >= kLooseMaxHz || rate < kLooseMinHz || static_cast<double>(peaks.size()) < kPulseCoverage * dur * rate)
+            return false;
+        // Pulses spread through the run (not a cluster of a neighbouring vowel's blurred edge)...
+        if (*std::max_element(iv.begin(), iv.end()) > kLooseMaxGap * mi || peaks.back() - peaks.front() < kLooseSpan * dur)
+            return false;
+        // ...standing well above the run's floor, with sharp onsets (narrowband noise such as an "h" has
+        // envelope bumps of ~5x its median that rise as slowly as they fall)...
+        if (median(contrast) < kLooseContrast || median(onset) > kLooseOnsetRatio)
+            return false;
+        // ...and as loud as the neighbouring voice: loudest frame within kNeighbourSec inside each side,
+        // the quieter side counts.
+        const auto nbFrames = static_cast<size_t>(std::max(1L, std::lround(kNeighbourSec * sr_ / static_cast<double>(hop_))));
+        double left = -200.0, right = -200.0;
+        for (size_t k = 1; k <= nbFrames && k <= a; ++k)
+            left = std::max(left, frameDb_[a - k]);
+        for (size_t k = 1; k <= nbFrames && b + k < frameDb_.size(); ++k)
+            right = std::max(right, frameDb_[b + k]);
+        const double perSample = static_cast<double>(2 * hop_) / kMicroPerHop; // samples in a 2 ms energy
+        if (toDb(median(peakE) / perSample) < std::min(left, right) - kLooseNeighbourDb)
+            return false;
+        int regular = 0;
+        for (double v : iv)
+            regular += std::fabs(v - mi) <= 0.25 * mi ? 1 : 0;
+        score = static_cast<double>(regular) / static_cast<double>(iv.size());
+        return true;
+    }
+
     void labelAperiodic()
     {
         const size_t F = lab_.size();
@@ -503,6 +641,58 @@ private:
                         conf_[i] = clamp01(regularity);
                     }
             f = g;
+        }
+        // Conservative fallback inside a note: a stretch between two voiced runs that still holds
+        // aperiodic frames is Creak (shifted with the note) rather than Unvoiced/Breath when it has
+        // low-rate sharp pulses (looseFry); sibilants, breaths and "h" fail that test. The stretch spans
+        // short tracked-voiced fragments (the tracker locks onto bits of fry) and short silent gaps
+        // between quiet pulses, so the test sees the whole fry, not fragments of it.
+        const auto shortVoi = static_cast<size_t>(std::lround(kFryVoicedFragmentSec * sr_ / static_cast<double>(hop_)));
+        const auto shortSil = static_cast<size_t>(std::lround(kFrySilentGapSec * sr_ / static_cast<double>(hop_)));
+        auto runEnd = [&](size_t f) { // end (exclusive) of the run of lab_[f]
+            size_t g = f;
+            while (g < F && lab_[g] == lab_[f])
+                ++g;
+            return g;
+        };
+        for (size_t f = 0; f < F;)
+        {
+            if (lab_[f] != kVoi)
+            {
+                ++f;
+                continue;
+            }
+            // f starts a voiced run; the candidate stretch starts at its end.
+            const size_t a = runEnd(f);
+            size_t g = a;
+            bool hasAper = false, closed = false;
+            while (g < F)
+            {
+                const size_t e = runEnd(g);
+                const Label l = lab_[g];
+                if (l == kAper || l == kCreak)
+                    hasAper = hasAper || l == kAper;
+                else if (l == kSil && e - g > shortSil)
+                    break;
+                else if (l == kVoi && (e - g > shortVoi || e == F))
+                {
+                    closed = true; // the next long voiced run
+                    break;
+                }
+                g = e;
+            }
+            if (closed && hasAper && g > a)
+            {
+                double score = 0.0;
+                if (looseFry(a, g - 1, score))
+                    for (size_t i = a; i < g; ++i)
+                        if (lab_[i] == kAper)
+                        {
+                            lab_[i] = kCreak;
+                            conf_[i] = clamp01(kLooseConfidence * score);
+                        }
+            }
+            f = std::max(g, a); // a > f: always progresses
         }
         for (size_t f = 0; f < F;)
         {
@@ -536,8 +726,8 @@ private:
         for (size_t f = 0; f < lab_.size(); ++f)
         {
             const int64_t j = jFirst_ + static_cast<int64_t>(f);
-            const int64_t s0 = std::max(rs_, j * hop_ - half_);
-            const int64_t s1 = std::min(re_, j * hop_ - half_ + hop_);
+            const int64_t s0 = std::max(eLo_, j * hop_ - half_);
+            const int64_t s1 = std::min(eHi_, j * hop_ - half_ + hop_);
             if (s1 <= s0)
                 continue;
             const SegmentClass c = toClass(lab_[f]);
@@ -757,7 +947,10 @@ private:
                 }
             }
             const float conf = cnt > 0 ? static_cast<float>(sum / cnt) : 0.5f;
-            out.push_back({start_ + s.start, start_ + s.end, s.cls, conf});
+            // Clip the context-wide segmentation to the requested range.
+            const int64_t a = std::max(s.start, rs_), b = std::min(s.end, re_);
+            if (b > a)
+                out.push_back({start_ + a, start_ + b, s.cls, conf});
         }
         return out;
     }
@@ -768,7 +961,7 @@ private:
     const PitchTrack& track_;
     int64_t start_, rs_, re_;
     int64_t hop_ = 0, half_ = 0;
-    int64_t jFirst_ = 0, jLast_ = 0, kLo_ = 0, readLo_ = 0, readHi_ = 0;
+    int64_t jFirst_ = 0, jLast_ = 0, eLo_ = 0, eHi_ = 0, kLo_ = 0, readLo_ = 0, readHi_ = 0;
     std::vector<double> microE_, microH_;
     std::vector<int64_t> microN_;
     std::vector<double> frameDb_, conf_, hz_;

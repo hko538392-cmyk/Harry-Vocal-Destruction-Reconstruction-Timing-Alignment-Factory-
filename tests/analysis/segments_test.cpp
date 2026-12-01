@@ -258,6 +258,20 @@ TEST_CASE("segments_subrange_only", "[segments]")
     CHECK(hi <= r1 + margin);
     CHECK(hi - lo <= (r1 - r0) + 2 * margin);
 
+    // With a track that also covers the label context (what a caller wanting sub-range determinism
+    // passes), the reads still stay inside the same margin.
+    {
+        const auto ctx = static_cast<int64_t>(std::ceil(hvda::kSegmentContextSec * sr));
+        const auto wide = hvda::trackPitch(x, len, sr, cfg, off, r0 - ctx, r1 + ctx);
+        lo = std::numeric_limits<int64_t>::max();
+        hi = std::numeric_limits<int64_t>::min();
+        const auto segsWide = hvda::classifySegments(fetch, len, sr, wide, off, r0, r1);
+        checkWellFormed(segsWide, off + r0, off + r1);
+        metric("subrange touched span (context track)", sr, static_cast<double>(hi - lo));
+        CHECK(lo >= r0 - margin);
+        CHECK(hi <= r1 + margin);
+    }
+
     // Sanity: the range content is still recognised (vowel at 300.3 s, burst at 300.8 s).
     const auto clsAt = [&](double sec) {
         const int64_t p = at(sec, sr);
@@ -279,4 +293,154 @@ TEST_CASE("segments_empty_and_off_grid", "[segments]")
     const auto track = hvda::trackPitch(x, buf.frames(), 48000.0);
     CHECK(hvda::classifySegments(x, buf.frames(), 48000.0, track, 0, 100, 100).empty());
     CHECK_THROWS_AS(hvda::classifySegments(x, buf.frames(), 48000.0, track, 7), std::invalid_argument);
+}
+
+namespace
+{
+/// A phrase with every class and several class changes: silence, vowel, fry, vowel, sibilant, vowel,
+/// breath, vowel, short burst, vowel, silence.
+AudioBuffer richPhrase(double sr)
+{
+    const double breathRms = std::pow(10.0, -45.0 / 20.0);
+    return sig::concat({sig::silence(0.25, sr), sig::vowel(220.0, kFormants, 0.4, sr),
+                        sig::pulses(45.0, 0.3, sr, {0.5}, 10.0), sig::vowel(220.0, kFormants, 0.3, sr),
+                        sig::noiseBurst(0.15, sr, 0.3, 3u, 4000.0), sig::vowel(220.0, kFormants, 0.3, sr),
+                        scaledTo(sig::noiseBurst(0.25, sr, 0.5, 9u), breathRms), sig::vowel(180.0, kFormants, 0.35, sr),
+                        sig::noiseBurst(0.015, sr, 0.3, 5u, 2000.0), sig::vowel(180.0, kFormants, 0.3, sr),
+                        sig::silence(0.25, sr)});
+}
+
+std::vector<Segment> clipTo(const std::vector<Segment>& segs, int64_t lo, int64_t hi)
+{
+    std::vector<Segment> out;
+    for (const auto& g : segs)
+        if (g.end > lo && g.start < hi)
+            out.push_back({std::max(g.start, lo), std::min(g.end, hi), g.cls, g.confidence});
+    return out;
+}
+
+bool sameLabels(const std::vector<Segment>& a, const std::vector<Segment>& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].start != b[i].start || a[i].end != b[i].end || a[i].cls != b[i].cls)
+            return false;
+    return true;
+}
+} // namespace
+
+TEST_CASE("segments_subrange_matches_full", "[segments]")
+{
+    // Sub-range determinism (design #16): classifying [r0, r1) gives exactly the full-file result
+    // clipped to [r0, r1), with no edge margin, wherever the range edges fall (inside vowels, fry,
+    // sibilant, breath, silence). The track only has to cover the range plus kSegmentContextSec.
+    for (double sr : kRates)
+    {
+        const auto buf = richPhrase(sr);
+        const float* x = buf.data[0].data();
+        const size_t n = buf.frames();
+        const auto fullTrack = hvda::trackPitch(x, n, sr);
+        const auto full = hvda::classifySegments(x, n, sr, fullTrack);
+        dump("subrange_matches_full full", sr, full);
+        checkWellFormed(full, 0, static_cast<int64_t>(n));
+        const auto ctx = static_cast<int64_t>(std::ceil(hvda::kSegmentContextSec * sr));
+        for (double len : {0.25, 0.6})
+            for (double t0 = 0.013; t0 + len < static_cast<double>(n) / sr; t0 += 0.0617)
+            {
+                const int64_t r0 = at(t0, sr), r1 = at(t0 + len, sr);
+                const auto track = hvda::trackPitch(x, n, sr, {}, 0, std::max<int64_t>(0, r0 - ctx),
+                                                    std::min<int64_t>(static_cast<int64_t>(n), r1 + ctx));
+                const auto sub = hvda::classifySegments(x, n, sr, track, 0, r0, r1);
+                const auto want = clipTo(full, r0, r1);
+                CAPTURE(sr, t0, len, describe(sub, sr), describe(want, sr));
+                checkWellFormed(sub, r0, r1);
+                CHECK(sameLabels(sub, want));
+            }
+    }
+}
+
+TEST_CASE("segments_fry_robust", "[segments]")
+{
+    // Real fry is irregular, shimmery, formant-filtered and often breathy; whatever the pulse test makes
+    // of it, a fry run between two voiced stretches must never be Unvoiced or Breath (design #1: creak
+    // is shifted with its note).
+    struct Variant
+    {
+        const char* label;
+        sig::FryOptions opt;
+    };
+    std::vector<Variant> variants;
+    for (uint32_t seed : {1u, 2u, 3u, 4u, 5u})
+        for (double peak : {0.05, 0.15, 0.4})
+        {
+            sig::FryOptions raw; // bare impulses, mild jitter
+            raw.formantFiltered = false;
+            raw.jitterPct = 10.0;
+            raw.seed = seed;
+            // Bare one-sample impulses carry little energy: at peak 0.05 and 96 kHz every 10 ms window
+            // is below the -55 dBFS activity threshold (Silence by definition), so raw starts at 0.1.
+            raw.peak = 2.0 * peak;
+            variants.push_back({"raw", raw});
+            sig::FryOptions shimmery; // formant-filtered, irregular, strong shimmer
+            shimmery.jitterPct = 30.0;
+            shimmery.shimmerPct = 50.0;
+            shimmery.seed = seed;
+            shimmery.peak = peak;
+            variants.push_back({"shimmery", shimmery});
+            sig::FryOptions breathy; // very irregular spacing, slow mean rate, aspiration noise
+            breathy.meanHz = 35.0;
+            breathy.jitterPct = 45.0;
+            breathy.shimmerPct = 40.0;
+            breathy.aspirationDb = -12.0;
+            breathy.seed = seed;
+            breathy.peak = peak;
+            variants.push_back({"breathy", breathy});
+            sig::FryOptions fast; // irregular fry near the top of the fry range
+            fast.meanHz = 55.0;
+            fast.jitterPct = 35.0;
+            fast.shimmerPct = 30.0;
+            fast.aspirationDb = -18.0;
+            fast.seed = seed;
+            fast.peak = peak;
+            variants.push_back({"fast", fast});
+        }
+    for (double sr : kRates)
+        for (const auto& v : variants)
+        {
+            const auto buf = sig::concat({sig::vowel(220.0, kFormants, 0.4, sr), sig::fry(0.3, sr, v.opt),
+                                          sig::vowel(220.0, kFormants, 0.4, sr)});
+            const auto segs = classify(buf);
+            CAPTURE(sr, v.label, v.opt.seed, v.opt.peak, describe(segs, sr));
+            checkWellFormed(segs, 0, static_cast<int64_t>(buf.frames()));
+            CHECK(allIn(segs, sr, 0.0, 1.1, [](SegmentClass c) {
+                return c == SegmentClass::Creak || c == SegmentClass::Voiced;
+            }));
+        }
+}
+
+TEST_CASE("segments_fricative_between_vowels_unvoiced", "[segments]")
+{
+    // The fry fallback must not swallow genuine fricatives: an "s" (noise above 4 kHz, 20 ms ramps)
+    // between two vowels stays Unvoiced at several levels and noise seeds.
+    for (double sr : kRates)
+        for (uint32_t seed : {21u, 22u, 23u})
+            for (double amp : {0.1, 0.3})
+            {
+                auto s = sig::noiseBurst(0.14, sr, amp, seed, 4000.0);
+                const auto ramp = at(0.020, sr);
+                const auto len = static_cast<int64_t>(s.frames());
+                for (int64_t i = 0; i < ramp; ++i)
+                {
+                    const auto g = static_cast<float>(static_cast<double>(i) / static_cast<double>(ramp));
+                    s.data[0][static_cast<size_t>(i)] *= g;
+                    s.data[0][static_cast<size_t>(len - 1 - i)] *= g;
+                }
+                const auto buf = sig::concat({sig::vowel(220.0, kFormants, 0.4, sr), s, sig::vowel(220.0, kFormants, 0.4, sr)});
+                const auto segs = classify(buf);
+                CAPTURE(sr, seed, amp, describe(segs, sr));
+                checkWellFormed(segs, 0, static_cast<int64_t>(buf.frames()));
+                CHECK(allIn(segs, sr, 0.425, 0.515, [](SegmentClass c) { return c == SegmentClass::Unvoiced; }));
+                CHECK(allIn(segs, sr, 0.0, 0.94, [](SegmentClass c) { return c != SegmentClass::Creak; }));
+            }
 }

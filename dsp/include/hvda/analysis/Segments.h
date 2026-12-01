@@ -30,6 +30,12 @@ struct Segment
     float confidence = 0.0f; ///< [0, 1]
 };
 
+/// Label context: every range is classified as if it extended this far beyond each edge (clipped to
+/// the data and to the frames `track` covers), and the result is clipped back to the range. A track
+/// covering [rangeStart - kSegmentContextSec, rangeEnd + kSegmentContextSec) therefore makes a
+/// sub-range result equal to the whole-file result clipped to that range (design #16).
+inline constexpr double kSegmentContextSec = 0.150;
+
 /// Pull-style sample access: copy source samples [localIndex, localIndex + count) into dst. The
 /// classifier never asks for anything outside [0, n). Lets callers read lazily (e.g. from an ARA host)
 /// and lets tests count exactly which samples were read.
@@ -44,7 +50,10 @@ using SampleFetch = std::function<void(int64_t localIndex, size_t count, float* 
 ///    normalised autocorrelation (lowpassed input) at its f0: aperiodic stretches are carved out (the
 ///    tracker's 50 ms window bridges bursts < ~30 ms and blurs onsets ~25 ms) and run edges extended
 ///    into periodic frames the tracker missed; voiced frames below 60 Hz are Creak;
-/// 3. each remaining aperiodic run touching voiced audio that is a sub-60 Hz pulse train is Creak;
+/// 3. each remaining aperiodic run touching voiced audio that is a sub-60 Hz pulse train is Creak; a
+///    stretch between two voiced runs that fails that test is still Creak when it holds low-rate
+///    (20-90 Hz), sharp-onset pulses as loud as its neighbours (conservative: irregular, shimmery or
+///    breathy fry is shifted with its note; sibilants, breaths and "h" are noise and fail it);
 ///    otherwise each frame is Breath (quiet) or Unvoiced (loud), with hysteresis;
 /// 4. segments shorter than 20 ms are absorbed into a neighbour, except that a short aperiodic
 ///    segment between shiftable neighbours is widened instead (a consonant is never shifted);
@@ -56,9 +65,14 @@ using SampleFetch = std::function<void(int64_t localIndex, size_t count, float* 
 /// means n). `track` must come from trackPitch over (at least) the same range with the same
 /// startSample. Returned segments use source sample positions (startSample + local), are contiguous,
 /// non-empty, and cover exactly [startSample + rangeStart, startSample + rangeEnd) (empty result for an
-/// empty range). Reads stay inside [rangeStart - (100 ms + hop), rangeEnd + 100 ms + hop) clipped to
-/// [0, n), which is inside the tracker's warm-up margin (warmupHops * hop) for its defaults, so lazy
-/// analysis of a sub-range only touches samples near that range (design #16).
+/// empty range). The whole pipeline runs over the range plus kSegmentContextSec either side (limited
+/// to the data and to the frames `track` covers) and the result is clipped to the range, so with a
+/// track covering that context a sub-range result equals the whole-file result clipped to the range
+/// (only a decision run longer than the context that crosses a range edge, e.g. > 150 ms of fry or
+/// of level hovering inside the silence hysteresis band, can differ). Reads stay inside
+/// [rangeStart - (kSegmentContextSec + 40 ms + hop), rangeEnd + kSegmentContextSec + 40 ms + hop)
+/// clipped to [0, n), inside the tracker's warm-up margin (warmupHops * hop + hop = 205 ms) for its
+/// defaults, so lazy analysis of a sub-range only touches samples near that range (design #16).
 std::vector<Segment> classifySegments(const SampleFetch& fetch, size_t n, double sr, const PitchTrack& track,
                                       int64_t startSample = 0, int64_t rangeStart = 0, int64_t rangeEnd = -1);
 
