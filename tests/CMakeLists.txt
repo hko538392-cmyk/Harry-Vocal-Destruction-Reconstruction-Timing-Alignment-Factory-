@@ -1,7 +1,12 @@
-add_executable(hvda_tests smoke_test.cpp)
-target_link_libraries(hvda_tests PRIVATE hvda_dsp Catch2::Catch2WithMain)
+add_library(hvda_test_support STATIC support/Signals.cpp)
+target_include_directories(hvda_test_support PUBLIC support)
+target_link_libraries(hvda_test_support PUBLIC hvda_dsp)
+
+add_executable(hvda_tests smoke_test.cpp io/wav_test.cpp)
+target_link_libraries(hvda_tests PRIVATE hvda_dsp hvda_test_support Catch2::Catch2WithMain)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_tests PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(hvda_test_support PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
