@@ -26,10 +26,11 @@ struct PitchTrackerConfig
     int hopSamples = 0; ///< 0 -> round(5 ms * sampleRate)
     /// Base of the voicing decision: a frame is voiced when some CMND dip lies below its lag's
     /// threshold (with Viterbi hysteresis), and such a dip makes every integer multiple of its lag a
-    /// suspected sub-octave. The threshold is this value for f0 >= 250 Hz and rises with the period
-    /// below that (period jitter is a fraction of the period, so it lifts the CMND of long periods
-    /// more), up to 0.6 at ~125-100 Hz, tapering back to this value at 60 Hz (fry is left to the
-    /// segment classifier); a dip at 2-4x the lag of an equal-or-better dip keeps that dip's threshold.
+    /// suspected sub-octave. The threshold is this value for f0 >= 250 Hz and below 60 Hz (fry is left
+    /// to the segment classifier); in between it rises with the period (period jitter is a fraction of
+    /// the period, so it lifts the CMND of long periods more), up to 0.75, but only for a dip whose
+    /// frame is periodic once each period is aligned on its own (jitter, not noise or hum); a dip at
+    /// 2-4x the lag of an equal-or-better dip keeps that dip's threshold.
     float voicingThreshold = 0.15f;
     /// Extra frames decoded (and discarded) either side of the requested range so that sub-range
     /// results equal whole-file results.

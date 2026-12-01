@@ -31,16 +31,24 @@ constexpr double kVoicingSwitchCost = 4.0;  ///< voiced <-> unvoiced transition
 /// true-period CMND at 3 % jitter (synthetic vowel, F1 700 Hz) p95 0.12 at 220 Hz, 0.25 at 150 Hz,
 /// 0.44 at 110 Hz (single frames to 0.68), against voicingThreshold 0.15. The threshold at a lag is
 /// voicingThreshold * (lag / kJitterRefLagSec)^2 (never below voicingThreshold), capped at
-/// kJitterThresholdCap: below every noise frame measured (white, 300 Hz- and 4 kHz-highpassed noise at
-/// 44.1/96 kHz: minimum CMND 0.71, median 0.80-0.84).
+/// kJitterThresholdCap (0.75 lets an 82 Hz F1-700 vowel with 3 % jitter stay >= 90 % voiced). The cap
+/// is not what keeps noise out (white / highpassed noise reaches CMND 0.71): the aligned-periodicity
+/// evidence below is.
 constexpr double kJitterRefLagSec = 0.004;
-constexpr double kJitterThresholdCap = 0.6;
-/// Below kJitterFullHz the allowance tapers (linear in log f) back to voicingThreshold at kJitterZeroHz:
-/// sub-60 Hz phonation is fry, recognised by the segmenter from its pulses. Strongly jittered fry (30-45 %)
-/// otherwise tracks as a pitch hopping between ~43 and ~65 Hz and splits into Voiced / Creak / Unvoiced
-/// fragments.
-constexpr double kJitterFullHz = 100.0;
-constexpr double kJitterZeroHz = 60.0;
+/// The allowance only applies to a dip that is periodic once each period is aligned on its own:
+/// alignedPeriodicity >= 1 - kJitterEvidenceFraction * voicingThreshold (0.925 at the default), i.e.
+/// stricter than the strict threshold's own periodicity. Jitter only misaligns periods (synthetic
+/// jittered vowels read ~0.95-0.99); noise, breath, or a 100/120 Hz mains hum 5-10 dB under a breath
+/// stay near their periodic energy fraction (a hum 6 dB above the in-band noise reads ~0.8-0.85, hence
+/// the margin; at 1 - voicingThreshold the hum case still voiced at 96 kHz). Alignment search
+/// +/- kJitterAlignFrac of the lag (period jitter reaches 2-3 %), chunks of half a period.
+constexpr double kJitterAlignFrac = 0.04;
+constexpr double kJitterChunksPerPeriod = 2.0;
+constexpr double kJitterEvidenceFraction = 0.5;
+constexpr double kJitterThresholdCap = 0.75;
+/// No allowance below kJitterMinHz: sub-60 Hz phonation is fry, recognised by the segmenter from its
+/// pulses (and 30-45 % fry jitter is far beyond the 2-3 % this allowance is for).
+constexpr double kJitterMinHz = 60.0;
 /// A dip at 2..kDivisorMaxMultiple times the lag of an equal-or-better dip is that dip's sub-harmonic
 /// and inherits its (stricter) threshold, so a long-lag threshold never voices a decaying vowel's or a
 /// consonant's sub-harmonic dip. Larger multiples are left alone: formant-ringing dips (F1 at 5-8 f0 for
@@ -321,6 +329,9 @@ private:
         {
             Dip& d = dips_[i];
             d.threshold = thresholdAt(d.lag);
+            if (d.value >= cfg_.voicingThreshold && d.value < d.threshold &&
+                alignedPeriodicity(seg, len, d.lag) < 1.0 - kJitterEvidenceFraction * cfg_.voicingThreshold)
+                d.threshold = cfg_.voicingThreshold; // aperiodic for another reason than jitter
             for (size_t k = 0; k < i; ++k) // dips_ is ascending in lag
             {
                 const Dip& g = dips_[k];
@@ -374,18 +385,75 @@ private:
         return count;
     }
 
-    /// Jitter-tolerant voicing threshold at a lag (see kJitterRefLagSec, kJitterFullHz).
+    /// Periodicity of the frame at `lag` with each period aligned on its own: the comparisons x[i] vs
+    /// x[i + l] are split into chunks of about half a period, each aligned at its best normalised
+    /// correlation over l within kJitterAlignFrac of `lag`, and the chunks' sums pooled. Period jitter
+    /// only misaligns periods, so a jittered voice reads near 1; noise, or a hum under noise, stays
+    /// near its periodic energy fraction. (Energy weighting is safe here: the window is the frame's
+    /// own 2 / minHz of audio.) No allocation.
+    double alignedPeriodicity(const std::vector<double>& seg, int len, double lag) const
+    {
+        const int lo = std::max(1, static_cast<int>(std::floor(lag * (1.0 - kJitterAlignFrac))));
+        const int hi = static_cast<int>(std::ceil(lag * (1.0 + kJitterAlignFrac)));
+        const int usable = len - hi;
+        const int chunkLen = std::max(1, static_cast<int>(std::lround(lag / kJitterChunksPerPeriod)));
+        const int chunks = usable / chunkLen;
+        if (chunks < 1)
+            return 0.0;
+        // Coarse-to-fine over l in steps well below a quarter cycle of the analysis lowpass edge, so a
+        // chunk's correlation peak cannot be stepped over.
+        const int step = std::max(1, static_cast<int>(std::floor(sr_ / (4.0 * kLowpassHz))));
+        // The sums are taken every `stride` samples: the input is band-limited to kLowpassHz, so a
+        // >= 2.5 x kLowpassHz sampling of the products estimates the same correlations at a fraction
+        // of the cost.
+        const int stride = std::max(1, static_cast<int>(std::floor(sr_ / (2.5 * kLowpassHz))));
+        double pxy = 0.0, pxx = 0.0, pyy = 0.0;
+        for (int k = 0; k < chunks; ++k)
+        {
+            const int i0 = k * chunkLen, i1 = i0 + chunkLen;
+            double best = -2.0, bxy = 0.0, bxx = 0.0, byy = 0.0;
+            int bestL = lo;
+            auto tryLag = [&](int l) {
+                double xy = 0.0, xx = 0.0, yy = 0.0;
+                for (int i = i0; i < i1; i += stride)
+                {
+                    const double a = seg[static_cast<size_t>(i)], b = seg[static_cast<size_t>(i + l)];
+                    xy += a * b;
+                    xx += a * a;
+                    yy += b * b;
+                }
+                const double den = std::sqrt(xx * yy);
+                const double r = den > 0.0 ? xy / den : 0.0;
+                if (r > best)
+                {
+                    best = r;
+                    bestL = l;
+                    bxy = xy;
+                    bxx = xx;
+                    byy = yy;
+                }
+            };
+            for (int l = lo; l <= hi; l += step)
+                tryLag(l);
+            const int c = bestL;
+            for (int l = std::max(lo, c - step + 1); l <= std::min(hi, c + step - 1); ++l)
+                if (l != c)
+                    tryLag(l);
+            pxy += bxy;
+            pxx += bxx;
+            pyy += byy;
+        }
+        const double den = std::sqrt(pxx * pyy);
+        return den > 0.0 ? pxy / den : 0.0;
+    }
+
+    /// Jitter-tolerant voicing threshold at a lag (see kJitterRefLagSec, kJitterMinHz).
     double thresholdAt(double lag) const
     {
         const double vt = cfg_.voicingThreshold;
         const double r = lag / (kJitterRefLagSec * sr_);
         const double full = std::max(vt, std::min(kJitterThresholdCap, vt * r * r));
-        const double hz = sr_ / lag;
-        if (hz >= kJitterFullHz)
-            return full;
-        if (hz <= kJitterZeroHz)
-            return vt;
-        return vt + (full - vt) * std::log(hz / kJitterZeroHz) / std::log(kJitterFullHz / kJitterZeroHz);
+        return sr_ / lag >= kJitterMinHz ? full : vt;
     }
 
     struct Dip

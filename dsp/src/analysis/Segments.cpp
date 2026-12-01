@@ -366,8 +366,10 @@ private:
     /// Short-window normalised autocorrelation at period sr/hz around frame f's centre, on the signal
     /// lowpassed at kNacfLowpassHz (frication noise of a voiced fricative is high-band; the glottal
     /// periodicity lives below it). jitterTolerant: aligned chunk by chunk (see kNacfJitterFrac).
-    double nacf(size_t f, double hz, bool jitterTolerant)
+    double nacf(size_t f, double hz, bool jitterTolerant, double* minChunk = nullptr)
     {
+        if (minChunk)
+            *minChunk = 0.0;
         if (!(hz > 0.0))
             return 0.0;
         const double period = sr_ / hz;
@@ -427,6 +429,7 @@ private:
         const int64_t usable = len - lo;
         const int64_t chunks = !jitterTolerant ? 1 : std::max<int64_t>(1, std::lround(kNacfChunksPerPeriod * (static_cast<double>(len) / period - 1.0)));
         Sums pooled;
+        double lowest = 1.0;
         for (int64_t k = 0; k < chunks; ++k)
         {
             const int64_t i0 = usable * k / chunks, i1 = usable * (k + 1) / chunks;
@@ -453,7 +456,10 @@ private:
             pooled.xy += best.xy;
             pooled.xx += best.xx;
             pooled.yy += best.yy;
+            lowest = std::min(lowest, best.r());
         }
+        if (minChunk)
+            *minChunk = std::max(0.0, lowest);
         return std::max(0.0, pooled.r());
     }
 
@@ -475,8 +481,9 @@ private:
             }
         }
         // Short gaps in the tracker's voicing between voiced frames (period jitter can push its CMND
-        // over threshold for a few frames) are voiced when every frame is periodic once each period is
-        // aligned (jitter-tolerant NACF at the preceding frame's f0); a consonant is not.
+        // over threshold for a few frames) are voiced when every chunk of every gap frame is periodic
+        // once aligned (the lowest chunk correlation, not the energy-pooled one: loud neighbouring
+        // vowel periods in the window cannot carry a quiet burst or "h" in the gap).
         const auto maxGap = static_cast<size_t>(std::lround(kJitterGapSec * sr_ / static_cast<double>(hop_)));
         for (size_t f = 1; f < F;)
         {
@@ -493,8 +500,9 @@ private:
                 bool periodic = true;
                 for (size_t i = f; i < g && periodic; ++i)
                 {
-                    r[i] = nacf(i, hz_[f - 1], true);
-                    periodic = r[i] >= kNacfVoiced;
+                    double lowest = 0.0;
+                    r[i] = nacf(i, hz_[f - 1], true, &lowest);
+                    periodic = lowest >= kNacfVoiced;
                 }
                 if (periodic)
                     for (size_t i = f; i < g; ++i)
