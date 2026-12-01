@@ -1,0 +1,10 @@
+build*/
+test-audio/
+tests/corpus.local.json
+tools/spike/out/
+*.wav
+*.mp3
+*.aif
+*.aiff
+.superpowers/
+.DS_Store
