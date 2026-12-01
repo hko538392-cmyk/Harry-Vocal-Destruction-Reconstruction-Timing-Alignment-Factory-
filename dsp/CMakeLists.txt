@@ -1,5 +1,5 @@
 # Framework-free DSP core. No JUCE, no ARA: pure C++17, unit-testable.
-add_library(hvda_dsp STATIC src/Version.cpp src/io/Wav.cpp)
+add_library(hvda_dsp STATIC src/Version.cpp src/io/Wav.cpp src/analysis/PitchTrack.cpp)
 set_target_properties(hvda_dsp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(hvda_dsp PUBLIC include)
 target_compile_features(hvda_dsp PUBLIC cxx_std_17)
