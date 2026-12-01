@@ -55,7 +55,25 @@ struct Rng
     double uni() { return static_cast<double>(next()) / 2147483648.0 - 1.0; }
 };
 
-/// Pulse positions (in samples) at f0 with per-period jitter; calls fn(position, index).
+/// Pulse positions (fractional samples) at f0 with per-period jitter; calls fn(position, index).
+/// Adds amp * band-limited impulse (Hann-windowed sinc, 16 taps) centred at fractional position pos.
+void addImpulse(std::vector<float>& x, double pos, double amp)
+{
+    constexpr int kHalf = 8;
+    const long c = static_cast<long>(std::floor(pos));
+    const double frac = pos - static_cast<double>(c);
+    for (int k = -kHalf + 1; k <= kHalf; ++k)
+    {
+        const long idx = c + k;
+        if (idx < 0 || idx >= static_cast<long>(x.size()))
+            continue;
+        const double d = static_cast<double>(k) - frac; // distance from the pulse centre, |d| < kHalf
+        const double sinc = std::fabs(d) < 1e-12 ? 1.0 : std::sin(kPi * d) / (kPi * d);
+        const double win = 0.5 * (1.0 + std::cos(kPi * d / kHalf));
+        x[static_cast<size_t>(idx)] += static_cast<float>(amp * sinc * win);
+    }
+}
+
 template <class Fn>
 void forEachPulse(double f0, size_t frames, double sr, double jitterPct, uint32_t seed, Fn fn)
 {
@@ -65,7 +83,7 @@ void forEachPulse(double f0, size_t frames, double sr, double jitterPct, uint32_
     size_t idx = 0;
     while (pos < static_cast<double>(frames))
     {
-        fn(static_cast<size_t>(pos), idx++);
+        fn(pos, idx++);
         pos += period * (1.0 + (jitterPct / 100.0) * rng.uni());
     }
 }
@@ -143,7 +161,7 @@ AudioBuffer vowel(double f0, std::array<double, 3> formants, double sec, double 
 {
     auto b = makeMono(nFrames(sec, sr), sr);
     auto& x = b.data[0];
-    forEachPulse(f0, x.size(), sr, jitterPct, 12345u, [&](size_t p, size_t) { x[p] = 1.0f; });
+    forEachPulse(f0, x.size(), sr, jitterPct, 12345u, [&](double p, size_t) { addImpulse(x, p, 1.0); });
 
     const double bw[3] = {80.0, 100.0, 120.0};
     for (int r = 0; r < 3; ++r)
@@ -171,7 +189,7 @@ AudioBuffer pulses(double f0, double sec, double sr, const std::vector<double>& 
     auto b = makeMono(nFrames(sec, sr), sr);
     auto& x = b.data[0];
     forEachPulse(f0, x.size(), sr, jitterPct, 54321u,
-                 [&](size_t p, size_t i) { x[p] = static_cast<float>(ampPattern[i % ampPattern.size()]); });
+                 [&](double p, size_t i) { addImpulse(x, p, ampPattern[i % ampPattern.size()]); });
     return b;
 }
 

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
+#include <vector>
 
 namespace
 {
@@ -59,4 +60,60 @@ TEST_CASE("signals_basic_properties", "[io][signals]")
           == vowel(220.0, {700.0, 1200.0, 2600.0}, 0.5, sr, 2.0).data);
     const auto seq = basicSequence(sr);
     CHECK(seq.frames() == silence(0.3, sr).frames() * 2 + v.frames() * 2 + noiseBurst(0.15, sr, 0.3, 1).frames());
+}
+
+namespace
+{
+// Period estimate (Hz) from the autocorrelation peak near the nominal period, parabolic interpolation.
+double estimateF0(const std::vector<float>& x, double sr, double nominal)
+{
+    // Use a lag of K periods so interpolation error is divided by K.
+    constexpr int K = 40;
+    const double p0 = K * sr / nominal;
+    const int lo = static_cast<int>(p0 - 0.5 * sr / nominal), hi = static_cast<int>(p0 + 0.5 * sr / nominal) + 1;
+    auto ac = [&](int lag) {
+        double a = 0.0;
+        for (size_t i = 0; i + static_cast<size_t>(lag) < x.size(); ++i)
+            a += static_cast<double>(x[i]) * x[i + static_cast<size_t>(lag)];
+        return a;
+    };
+    int best = lo;
+    double bv = -1e300;
+    for (int l = lo; l <= hi; ++l)
+        if (const double v = ac(l); v > bv) { bv = v; best = l; }
+    const double a = ac(best - 1), b = ac(best), c = ac(best + 1);
+    const double lag = best + 0.5 * (a - c) / (a - 2.0 * b + c);
+    return K * sr / lag;
+}
+double cents(double f, double ref) { return 1200.0 * std::log2(f / ref); }
+} // namespace
+
+TEST_CASE("signals_f0_accurate_fractional_period", "[io][signals]")
+{
+    using namespace hvda::signals;
+    for (double sr : {44100.0, 48000.0, 96000.0})
+        for (double f : {220.0, 880.0})
+        {
+            const auto v = vowel(f, {700.0, 1200.0, 2600.0}, 1.0, sr);
+            CHECK(std::fabs(cents(estimateF0(v.data[0], sr, f), f)) < 1.0);
+            const auto p = pulses(f, 1.0, sr, {1.0});
+            CHECK(std::fabs(cents(estimateF0(p.data[0], sr, f), f)) < 1.0);
+        }
+}
+
+TEST_CASE("harmonics_missing_fundamental", "[io][signals]")
+{
+    const double sr = 48000.0;
+    const auto h = hvda::signals::harmonics(150.0, 2, 8, 1.0, sr);
+    auto mag = [&](double f) {
+        double re = 0, im = 0;
+        for (size_t i = 0; i < h.data[0].size(); ++i)
+        {
+            const double ph = 2.0 * 3.14159265358979323846 * f * static_cast<double>(i) / sr;
+            re += h.data[0][i] * std::cos(ph);
+            im += h.data[0][i] * std::sin(ph);
+        }
+        return std::sqrt(re * re + im * im);
+    };
+    CHECK(mag(150.0) < 1e-3 * mag(300.0));
 }
