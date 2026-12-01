@@ -1,5 +1,5 @@
 # Framework-free DSP core. No JUCE, no ARA: pure C++17, unit-testable.
-add_library(hvda_dsp STATIC src/Version.cpp)
+add_library(hvda_dsp STATIC src/Version.cpp src/io/Wav.cpp)
 set_target_properties(hvda_dsp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(hvda_dsp PUBLIC include)
 target_compile_features(hvda_dsp PUBLIC cxx_std_17)
@@ -9,3 +9,4 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   # -ffp-contract=off: no FMA fusion, so renders are bit-identical across arm64 and x86_64.
   target_compile_options(hvda_dsp PRIVATE -Wall -Wextra -Wpedantic -ffp-contract=off)
 endif()
+target_link_libraries(hvda_dsp PRIVATE hvda_dr_wav)
