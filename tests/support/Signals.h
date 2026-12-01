@@ -29,6 +29,21 @@ AudioBuffer harmonics(double f0, int from, int to, double sec, double sr);
 AudioBuffer concat(std::initializer_list<AudioBuffer> parts);
 /// Adds a DC offset and a sine at rumbleHz, rumbleDb relative to the input's peak.
 AudioBuffer withDcAndRumble(const AudioBuffer& buf, double dc, double rumbleHz, double rumbleDb);
+/// Synthetic vocal fry: glottal impulses at a mean rate with per-period jitter (uniform, +/- jitterPct
+/// of the period, so jitter 40 gives intervals 0.6..1.4 periods) and per-pulse amplitude shimmer
+/// (+/- shimmerPct), optionally through the vowel's three formant resonators, optionally with white
+/// aspiration noise aspirationDb relative to the pulses' RMS; normalised to the given peak.
+struct FryOptions
+{
+    double meanHz = 45.0;
+    double jitterPct = 10.0;
+    double shimmerPct = 0.0;
+    bool formantFiltered = true;
+    double aspirationDb = -200.0;
+    double peak = 0.3;
+    uint32_t seed = 1u;
+};
+AudioBuffer fry(double sec, double sr, const FryOptions& opt);
 /// silence .3, vowel, noise burst, vowel, silence .3 (shared fixture).
 AudioBuffer basicSequence(double sr);
 } // namespace hvda::signals
