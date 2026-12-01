@@ -15,13 +15,14 @@ AudioBuffer sine(double f, double sec, double sr, double amp = 0.5);
 AudioBuffer glide(double f0, double f1, double sec, double sr, double amp = 0.5);
 /// Sine with sinusoidal pitch modulation of +/- depthCents at rateHz.
 AudioBuffer vibrato(double f, double depthCents, double rateHz, double sec, double sr, double amp = 0.5);
-/// Uniform white noise in [-amp, amp] from a seeded PRNG; highpassHz > 0 applies a 2nd-order highpass.
+/// Uniform white noise in [-amp, amp] from a seeded PRNG; highpassHz > 0 applies a 2nd-order highpass
+/// (the filtered output can overshoot amp slightly; it is not renormalised).
 AudioBuffer noiseBurst(double sec, double sr, double amp, uint32_t seed, double highpassHz = 0.0);
 AudioBuffer silence(double sec, double sr);
 /// Glottal pulse train at f0 (jitterPct = per-period random deviation, %) through three 2-pole
 /// resonators (bandwidths 80/100/120 Hz); normalised to peak 0.5.
 AudioBuffer vowel(double f0, std::array<double, 3> formants, double sec, double sr, double jitterPct = 0.0);
-/// Impulse train whose successive amplitudes cycle through ampPattern (vocal fry / period doubling).
+/// Pulse positions are fractional (band-limited impulses), so f0 is exact. Impulse train whose successive amplitudes cycle through ampPattern (vocal fry / period doubling).
 AudioBuffer pulses(double f0, double sec, double sr, const std::vector<double>& ampPattern, double jitterPct = 0.0);
 /// Equal-amplitude sum of harmonics from..to of f0 (no fundamental when from >= 2); peak 0.5.
 AudioBuffer harmonics(double f0, int from, int to, double sec, double sr);
