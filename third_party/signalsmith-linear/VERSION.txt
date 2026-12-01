@@ -1,0 +1,1 @@
+github.com/Signalsmith-Audio/linear tag 0.6.6 (7bb1c8f36794d6980080ce817c91f8da8fe56a66), MIT. Required by signalsmith-stretch 1.4.0 (replaces the older 'dsp' dependency).

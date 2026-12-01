@@ -1,0 +1,52 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  release-universal:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - name: No audio in repo
+        run: scripts/check_no_audio.sh
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DHVDA_BUILD_PLUGIN=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Universal binary check
+        run: |
+          archs="$(lipo -archs build/dsp/libhvda_dsp.a)"
+          echo "libhvda_dsp.a archs: $archs"
+          case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "not universal"; exit 1;; esac
+
+  asan-ubsan:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - name: Configure (native arch only)
+        run: >
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DHVDA_SANITIZE=asan
+          -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DHVDA_BUILD_PLUGIN=OFF
+      - run: cmake --build build-asan --parallel
+      - run: ctest --test-dir build-asan --output-on-failure
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+
+  tsan:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - name: Configure (native arch only)
+        run: >
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHVDA_SANITIZE=tsan
+          -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DHVDA_BUILD_PLUGIN=OFF
+      - run: cmake --build build-tsan --parallel
+      - run: ctest --test-dir build-tsan --output-on-failure
