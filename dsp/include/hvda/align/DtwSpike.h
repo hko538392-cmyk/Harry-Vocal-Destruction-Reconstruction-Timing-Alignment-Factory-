@@ -52,7 +52,9 @@ struct AlignStats
 /// Release (phrase-end) error: a rigid gap (silence, breath) carries the offset of the onset after it,
 /// so the voiced end before the gap lands off the guide's release by the change of offset across the gap.
 /// Each offset lies within the tolerance of the reference line, so this error is at most 2 x toleranceMs
-/// (and the phrase-final vowel absorbs it within the [0.5, 2] slope limits). Only the take's last voiced
+/// (plus the takes' onset-detection difference, a few ms); it is within toleranceMs only when the
+/// phrase offsets on either side of the gap differ by at most toleranceMs. The phrase-final vowel absorbs
+/// it within the [0.5, 2] slope limits. Only the take's last voiced
 /// end is snapped to the guide's.
 ///
 /// Pipeline: (1) global offset: cross-correlation of the two takes' voiced indicators on a 1 ms grid

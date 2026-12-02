@@ -380,7 +380,6 @@ TEST_CASE("dtw_recovers_known_warp", "[align]")
         const Result r = align(p, 50);
         checkMonotonic(r.map);
     checkSlopes(r.map, p.dub.segs);
-        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "known_warp", 5.0);
         checkCost(r.st, sr, "known_warp");
@@ -401,7 +400,6 @@ TEST_CASE("dtw_respects_tolerance", "[align]")
         const double tolS = 0.025 * sr;
         checkMonotonic(r.map);
     checkSlopes(r.map, p.dub.segs);
-        checkSlopes(r.map, p.dub.segs);
         double worst = 0.0;
         for (int64_t x = 0; x < static_cast<int64_t>(p.dub.buf.frames()); x += 48)
             worst = std::max(worst, std::fabs(r.map.outAtExact(static_cast<double>(x)) - static_cast<double>(x) -
@@ -435,7 +433,6 @@ TEST_CASE("dtw_respects_tolerance", "[align]")
         CHECK(std::fabs(static_cast<double>(r.st.globalOffset) + 0.060 * sr) <= 0.010 * sr);
         checkMonotonic(r.map);
     checkSlopes(r.map, p.dub.segs);
-        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "tolerance_global", 5.0);
     }
@@ -521,7 +518,6 @@ TEST_CASE("dtw_fast_rap", "[align]")
         const Result r = align(p, 40);
         checkMonotonic(r.map);
     checkSlopes(r.map, p.dub.segs);
-        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "fast_rap", 5.0);
         checkCost(r.st, sr, "fast_rap");
@@ -566,7 +562,6 @@ TEST_CASE("dtw_noise_only_no_warp", "[align]")
         const Result r = align(p, 25);
         checkMonotonic(r.map);
     checkSlopes(r.map, p.dub.segs);
-        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "noise_region", 5.0);
     }
@@ -582,7 +577,6 @@ TEST_CASE("dtw_low_high_f0", "[align]")
         const Result r = align(p, 30);
         checkMonotonic(r.map);
     checkSlopes(r.map, p.dub.segs);
-        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "f0_" + std::to_string(static_cast<int>(f0)), 5.0);
     }
@@ -603,7 +597,8 @@ TEST_CASE("dtw_breath_in_dub", "[align]")
     checkRigid(r.map, p.dub.segs);
     checkOnsets(r, p, "breath", 5.0);
     // Phrase 1's release: its vowel absorbs the 20 ms (silence and breath are rigid), so the release
-    // lands 20 ms late; bounded by the tolerance.
+    // lands 20 ms late. Within the tolerance here only because the offset change across the gap (20 ms)
+    // is <= tolerance; the general bound is 2 x tolerance (dtw_multi_phrase_release).
     checkReleases(r.map, p, gs, "breath", 25.0);
 }
 
@@ -642,8 +637,9 @@ TEST_CASE("dtw_non_identical_dub", "[align]")
 TEST_CASE("dtw_multi_phrase_release", "[align]")
 {
     // Three phrases of three syllables, 250 ms apart; the dub (a different take) moves each phrase as a
-    // whole (+10, -10, +12 ms) plus +/-5 ms per syllable. Releases are logged against construction truth
-    // and must stay within the tolerance.
+    // whole plus a few ms per syllable. Releases are logged against construction truth. Silence is rigid,
+    // so a phrase-final vowel's release lands off by the change of offset across the following gap
+    // (header: at most 2 x tolerance).
     const double sr = 48000.0;
     std::vector<Syl> syls;
     for (int ph = 0; ph < 3; ++ph)
@@ -651,14 +647,34 @@ TEST_CASE("dtw_multi_phrase_release", "[align]")
             syls.push_back(Syl{k == 0 && ph > 0 ? 0.25 : 0.03, 0.0, 0.05, 0.15, 220.0});
     syls = guideAttack(syls);
     const auto other = otherSinger(syls);
-    const Pair p = makePair(sr, syls, ms({10, 15, 5, -10, -15, -5, 12, 17, 7}), 0.3, &other);
-    const Result r = align(p, 25);
-    checkMonotonic(r.map);
-    checkSlopes(r.map, p.dub.segs);
-    checkRigid(r.map, p.dub.segs);
-    checkOnsets(r, p, "multi_phrase", 5.0);
-    checkCost(r.st, sr, "multi_phrase");
-    checkReleases(r.map, p, syls, "multi_phrase", 25.0);
+    SECTION("phrase offsets change by <= tolerance across each gap: releases within the tolerance")
+    {
+        // Phrases at about +10, -10, +12 ms (+/-5 ms per syllable): the offset changes across the gaps
+        // (15 and 17 ms) are <= tolerance, which is the only condition under which |release| <= tol holds.
+        const Pair p = makePair(sr, syls, ms({10, 15, 5, -10, -15, -5, 12, 17, 7}), 0.3, &other);
+        const Result r = align(p, 25);
+        checkMonotonic(r.map);
+        checkSlopes(r.map, p.dub.segs);
+        checkRigid(r.map, p.dub.segs);
+        checkOnsets(r, p, "multi_phrase", 5.0);
+        checkCost(r.st, sr, "multi_phrase");
+        checkReleases(r.map, p, syls, "multi_phrase", 25.0);
+    }
+    SECTION("phrase offsets change by ~44 ms across a gap: releases within 2 x tolerance + slack")
+    {
+        // Phrases at about +22, -22 and 0 ms with uneven per-syllable jitter, so the global offset (the
+        // voiced-overlap peak) sits near 0 and every phrase stays inside the tolerance of it, while the
+        // offset changes across the gaps are 44 ms (> tolerance, < 2 x tolerance) and 22 ms. Slack 5 ms:
+        // the snapped onset offsets carry the two takes' classifier onset-latency difference (measured up
+        // to 2.5 ms on these fixtures), and the global offset is estimated on a 1 ms grid.
+        const Pair p = makePair(sr, syls, ms({22, 20, 23, -21, -23, -20, 2, -3, 1}), 0.3, &other);
+        const Result r = align(p, 25);
+        checkMonotonic(r.map);
+        checkSlopes(r.map, p.dub.segs);
+        checkRigid(r.map, p.dub.segs);
+        checkOnsets(r, p, "multi_phrase_large", 5.0);
+        checkReleases(r.map, p, syls, "multi_phrase_large", 2.0 * 25.0 + 5.0);
+    }
 }
 
 TEST_CASE("dtw_extra_and_missing_dub_syllable", "[align]")
