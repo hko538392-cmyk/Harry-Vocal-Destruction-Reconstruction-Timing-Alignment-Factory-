@@ -47,4 +47,19 @@ struct PitchMarks
 /// frame in the same segment.
 PitchMarks findPitchMarks(const float* mono, size_t n, double sr, const PitchTrack& track,
                           const std::vector<Segment>& segments);
+
+/// Diagnostic-only: the marking mode chosen for one shiftable run.
+struct PitchMarkRunInfo
+{
+    int64_t lo = 0, hi = 0;
+    bool glottal = false;      ///< residual (glottal) marks; false = constant-phase fallback
+    bool hasVoiced = false;    ///< run has tracker-guided Voiced segments (mode evidence exists)
+    double medianCrest = 0.0, medianClarity = 0.0;
+};
+
+/// Same as findPitchMarks (identical marks), also reporting each run's mode (diagnostic tools only).
+/// forceGlottal (diagnostic only) keeps residual marks in every run instead of the fallback.
+PitchMarks findPitchMarks(const float* mono, size_t n, double sr, const PitchTrack& track,
+                          const std::vector<Segment>& segments, std::vector<PitchMarkRunInfo>* runs,
+                          bool forceGlottal = false);
 } // namespace hvda

@@ -4,3 +4,10 @@ target_link_libraries(hvda_render_preview PRIVATE hvda_dsp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_render_preview PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# Real-voice artifact diagnostics (metrics + isolation renders + Signalsmith reference).
+add_executable(hvda_diagnose diagnose.cpp)
+target_link_libraries(hvda_diagnose PRIVATE hvda_dsp hvda_signalsmith)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(hvda_diagnose PRIVATE -Wall -Wextra)
+endif()
