@@ -8,6 +8,7 @@
 
 #include <hvda/io/Wav.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -99,26 +100,58 @@ TEST_CASE("spike_cli_outputs: correct mode moves a flat note toward the semitone
     CHECK(std::stod(m.substr(at + 19)) < 1.0);
 }
 
-TEST_CASE("spike_cli_outputs: blind pair is loudness matched, seeded and keyed", "[spike]")
+namespace
+{
+double normCorr(const AudioBuffer& x, const AudioBuffer& y)
+{
+    double xy = 0, xx = 0, yy = 0;
+    const size_t n = std::min(x.frames(), y.frames());
+    for (size_t i = 0; i < n; ++i)
+    {
+        xy += double(x.data[0][i]) * y.data[0][i];
+        xx += double(x.data[0][i]) * x.data[0][i];
+        yy += double(y.data[0][i]) * y.data[0][i];
+    }
+    return xy / std::sqrt(xx * yy);
+}
+
+/// Runs a blind shift at `seed`, checks seed text, loudness and that key.json maps X1/X2 to the right
+/// content (up to the matching gain), and returns true when X1 is A_hvda.
+bool blindRun(const TempDir& t, const std::string& tag, unsigned long long seed)
+{
+    const std::string od = t.str(tag);
+    REQUIRE(run({"pitch", "--in", t.str("in.wav"), "--mode", "shift", "--semitones", "-3", "--out-dir", od, "--blind",
+                 "--seed", std::to_string(seed)}) == 0);
+    const std::string key = slurp(t.path / tag / "key.json");
+    CHECK(key.find("\"seed\": " + std::to_string(seed) + ",") != std::string::npos);
+    const auto x1 = hvda::readWav(od + "/X1.wav"), x2 = hvda::readWav(od + "/X2.wav");
+    const auto a = hvda::readWav(od + "/A_hvda.wav"), b = hvda::readWav(od + "/B_signalsmith.wav");
+    CHECK(std::abs(hvda::spike::integratedLoudnessLufs(x1) - hvda::spike::integratedLoudnessLufs(x2)) <= 0.5);
+    const bool x1IsA = key.find("\"X1\": \"A_hvda\"") != std::string::npos;
+    const bool x1IsB = key.find("\"X1\": \"B_signalsmith\"") != std::string::npos;
+    REQUIRE((x1IsA != x1IsB));
+    CHECK(key.find(x1IsA ? "\"X2\": \"B_signalsmith\"" : "\"X2\": \"A_hvda\"") != std::string::npos);
+    // The two renders must differ, so correlation distinguishes them.
+    REQUIRE(normCorr(a, b) < 0.99);
+    CHECK(normCorr(x1, x1IsA ? a : b) > 0.9999);
+    CHECK(normCorr(x2, x1IsA ? b : a) > 0.9999);
+    return x1IsA;
+}
+} // namespace
+
+TEST_CASE("spike_cli_outputs: blind pair is loudness matched, seeded, keyed and the key is true", "[spike]")
 {
     TempDir t("blind");
     hvda::writeWav(t.str("in.wav"), phrase(), 24);
-    REQUIRE(run({"pitch", "--in", t.str("in.wav"), "--mode", "shift", "--semitones", "-3", "--out-dir", t.str("o"),
-                 "--blind", "--seed", "1234"}) == 0);
-    REQUIRE(fs::exists(t.path / "o" / "X1.wav"));
-    REQUIRE(fs::exists(t.path / "o" / "X2.wav"));
-    const std::string key = slurp(t.path / "o" / "key.json");
-    CHECK(key.find("\"seed\": 1234") != std::string::npos);
-    const auto x1 = hvda::readWav(t.str("o/X1.wav"));
-    const auto x2 = hvda::readWav(t.str("o/X2.wav"));
-    const double l1 = hvda::spike::integratedLoudnessLufs(x1);
-    const double l2 = hvda::spike::integratedLoudnessLufs(x2);
-    CHECK(std::abs(l1 - l2) <= 0.5);
-    // Same seed, same assignment.
-    TempDir u("blind2");
-    REQUIRE(run({"pitch", "--in", t.str("in.wav"), "--mode", "shift", "--semitones", "-3", "--out-dir", u.str("o"),
-                 "--blind", "--seed", "1234"}) == 0);
-    CHECK(slurp(u.path / "o" / "key.json") == key);
+    // 9-digit seeds must be recorded exactly (no exponent form); scan seeds until both orders are seen.
+    bool sawA = false, sawB = false;
+    for (unsigned long long seed = 123456789ull; seed < 123456789ull + 12 && !(sawA && sawB); ++seed)
+        (blindRun(t, "s" + std::to_string(seed), seed) ? sawA : sawB) = true;
+    CHECK(sawA);
+    CHECK(sawB);
+    // Same seed, same key.
+    blindRun(t, "again", 123456789ull);
+    CHECK(slurp(t.path / "again" / "key.json") == slurp(t.path / "s123456789" / "key.json"));
 }
 
 TEST_CASE("spike_cli_outputs: align writes aligned.wav and timemap.csv", "[spike]")

@@ -113,6 +113,7 @@ struct Json
     Json& add(const std::string& k, const std::string& raw) { kv.emplace_back(k, raw); return *this; }
     Json& n(const std::string& k, double v) { return add(k, num(v)); }
     Json& s(const std::string& k, const std::string& v) { return add(k, str(v)); }
+    Json& u(const std::string& k, unsigned long long v) { return add(k, std::to_string(v)); } // exact integers
     Json& b(const std::string& k, bool v) { return add(k, v ? "true" : "false"); }
     std::string dump() const
     {
@@ -300,7 +301,7 @@ void writeBlind(const fs::path& dir, AudioBuffer a, AudioBuffer b, const AudioBu
     writeWav((dir / "X1.wav").string(), swap ? b : a, 24);
     writeWav((dir / "X2.wav").string(), swap ? a : b, 24);
     Json k;
-    k.n("seed", seed).s("X1", swap ? nameB : nameA).s("X2", swap ? nameA : nameB);
+    k.u("seed", seed).s("X1", swap ? nameB : nameA).s("X2", swap ? nameA : nameB);
     k.n("target_lufs", target).n("lufs_" + nameA + "_before", la).n("lufs_" + nameB + "_before", lb);
     k.n("lufs_X_difference_lu", std::fabs(ma - mb)).n("gain_db_" + nameA, target - la).n("gain_db_" + nameB, target - lb);
     k.s("loudness", "ITU-R BS.1770-4 K-weighted integrated loudness with gating, matched to the original; tolerance 0.5 LU");
@@ -308,7 +309,17 @@ void writeBlind(const fs::path& dir, AudioBuffer a, AudioBuffer b, const AudioBu
     writeText(dir / "key.json", k.dump());
 }
 
-uint32_t seedFrom(Args& a) { return a.has("seed") ? static_cast<uint32_t>(a.num("seed", 0)) : std::random_device{}(); }
+uint32_t seedFrom(Args& a)
+{
+    if (!a.has("seed")) return std::random_device{}();
+    try
+    {
+        const unsigned long long v = std::stoull(a.get("seed"));
+        if (v > 0xFFFFFFFFull) throw std::out_of_range("seed");
+        return static_cast<uint32_t>(v);
+    }
+    catch (...) { throw UsageError("--seed needs an integer 0..4294967295"); }
+}
 
 void requireSame(const AudioBuffer& x, const AudioBuffer& y, const char* what)
 {
