@@ -3,7 +3,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cerrno>
 #include <csignal>
+#include <poll.h>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -40,6 +43,7 @@ public:
     std::vector<std::string> log;
     std::string crashOp;
     bool tornWrite = false;
+    std::vector<SyncMode> modes;
 
     void writeFile(const fs::path& p, const std::vector<uint8_t>& b) override
     {
@@ -52,8 +56,9 @@ public:
         }
         files[p] = b;
     }
-    void fsyncFile(const fs::path& p) override
+    void fsyncFile(const fs::path& p, SyncMode m) override
     {
+        modes.push_back(m);
         log.push_back("fsyncFile:" + p.filename().string());
         if (crashOp == "fsyncFile") throw SimulatedCrash{};
     }
@@ -64,8 +69,14 @@ public:
         files[b] = std::move(files.at(a));
         files.erase(a);
     }
-    void fsyncDir(const fs::path&) override
+    void remove(const fs::path& p) noexcept override
     {
+        log.push_back("remove:" + p.filename().string());
+        files.erase(p);
+    }
+    void fsyncDir(const fs::path&, SyncMode m) override
+    {
+        modes.push_back(m);
         log.push_back("fsyncDir");
         if (crashOp == "fsyncDir") throw SimulatedCrash{};
     }
@@ -112,6 +123,14 @@ fs::path makeTempDir(const char* tag)
 }
 
 const fs::path kRoot = "/mem/Sessions";
+
+std::optional<uint64_t> revOf(const std::vector<uint8_t>& bytes)
+{
+    auto g = decodeGeneration(bytes);
+    if (g && g->result.state)
+        return g->result.state->revision;
+    return std::nullopt;
+}
 } // namespace
 
 TEST_CASE("mirror_debounces_writes")
@@ -244,8 +263,7 @@ TEST_CASE("mirror_recover_latest_valid")
     // Corrupt the newest generation: recovery falls back to the next newest.
     for (auto& kv : f.files)
     {
-        auto r = decode(kv.second);
-        if (r.state && r.state->revision == 5)
+        if (revOf(kv.second) == 5u)
             kv.second[kv.second.size() / 2] ^= 0xFF;
     }
     auto r = m.recover(keyOf(1));
@@ -255,8 +273,7 @@ TEST_CASE("mirror_recover_latest_valid")
     // Truncate that one too.
     for (auto& kv : f.files)
     {
-        auto d = decode(kv.second);
-        if (d.state && d.state->revision == 4)
+        if (revOf(kv.second) == 4u)
             kv.second.resize(10);
     }
     CHECK(m.latestRevision(keyOf(1)) == 3u);
@@ -277,6 +294,95 @@ TEST_CASE("mirror_recover_latest_valid")
     b.flushNow();
     CHECK(b.latestRevision(keyOf(1)) == 4u);
     CHECK(b.recover(keyOf(1))->revision == 4u);
+}
+
+TEST_CASE("mirror_recover_follows_write_order_not_revision")
+{
+    FaultFs f;
+    FakeClock c;
+    {
+        SessionMirror m(kRoot, f, c);
+        for (uint64_t r : {100, 101, 102, 50, 51, 52}) // restore to 50 then keep editing
+        {
+            m.noteChanged(stateAt(r));
+            m.flushNow();
+        }
+        auto r = m.recover(keyOf(1));
+        REQUIRE(r.has_value());
+        CHECK(r->revision == 52u);
+        CHECK(opCount(*r) == 52);
+    }
+    // Newest corrupt: falls back to the previous write (51), not the highest revision.
+    for (auto& kv : f.files)
+        if (revOf(kv.second) == 52u)
+            kv.second[20] ^= 0xFF;
+    SessionMirror m2(kRoot, f, c);
+    CHECK(m2.latestRevision(keyOf(1)) == 51u);
+
+    // A restarted process continues the sequence after the existing maximum.
+    FaultFs g;
+    {
+        SessionMirror a(kRoot, g, c);
+        for (uint64_t r : {100, 101, 102}) { a.noteChanged(stateAt(r)); a.flushNow(); }
+    }
+    SessionMirror b(kRoot, g, c);
+    b.noteChanged(stateAt(50));
+    b.flushNow();
+    CHECK(b.latestRevision(keyOf(1)) == 50u);
+}
+
+TEST_CASE("mirror_sync_strength")
+{
+    FaultFs f;
+    FakeClock c;
+    SessionMirror m(kRoot, f, c, 100ms);
+    m.noteChanged(stateAt(1));
+    c.advance(100ms);
+    m.tick();
+    REQUIRE(f.modes.size() == 2);
+    CHECK(f.modes[0] == SyncMode::Fast);
+    CHECK(f.modes[1] == SyncMode::Fast);
+    f.modes.clear();
+    m.noteChanged(stateAt(2));
+    m.flushNow();
+    REQUIRE(f.modes.size() == 2);
+    CHECK(f.modes[0] == SyncMode::Full);
+    CHECK(f.modes[1] == SyncMode::Full);
+}
+
+TEST_CASE("mirror_backoff_on_persistent_failure")
+{
+    FaultFs f;
+    FakeClock c;
+    SessionMirror m(kRoot, f, c, 100ms);
+    f.crashOp = "rename";
+    m.noteChanged(stateAt(1));
+    auto attempts = [&] {
+        return std::count_if(f.log.begin(), f.log.end(), [](const std::string& e) { return e.rfind("write:", 0) == 0; });
+    };
+    for (int i = 0; i < 200; ++i) // 10 s of fake time
+    {
+        c.advance(50ms);
+        m.tick();
+    }
+    const auto n = attempts();
+    CHECK(n >= 5);
+    CHECK(n <= 7); // 100, 350, 850, 1850, 3850, 7850 ms: bounded, not one per tick
+    CHECK(m.failureCount() == static_cast<uint64_t>(n));
+    CHECK(m.hasPending());
+    CHECK(f.files.empty()); // temp files were removed
+    // flushNow ignores the backoff.
+    m.flushNow();
+    CHECK(attempts() == n + 1);
+    // Recovery: once the fault clears, a tick after the backoff writes and resets it.
+    f.crashOp.clear();
+    for (int i = 0; i < 200 && m.hasPending(); ++i)
+    {
+        c.advance(100ms);
+        m.tick();
+    }
+    CHECK_FALSE(m.hasPending());
+    CHECK(m.latestRevision(keyOf(1)) == 1u);
 }
 
 TEST_CASE("mirror_saveas_sessions_isolated")
@@ -342,6 +448,48 @@ TEST_CASE("mirror_tests_use_tempdir")
     fs::remove_all(tmp);
 }
 
+namespace
+{
+/// Owns the forked child: on every exit path (REQUIRE failure included) it SIGKILLs and reaps it.
+struct ChildGuard
+{
+    pid_t pid = -1;
+    int rfd = -1;
+    int status = 0;
+    bool reaped = false;
+    ~ChildGuard()
+    {
+        if (rfd >= 0)
+            ::close(rfd);
+        reap();
+    }
+    void reap()
+    {
+        if (pid > 0 && !reaped)
+        {
+            ::kill(pid, SIGKILL);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            {
+            }
+            reaped = true;
+        }
+    }
+};
+
+/// Reads one u64 with a timeout; false on timeout, EOF or error.
+bool readU64(int fd, uint64_t& out, int timeoutMs)
+{
+    pollfd p{fd, POLLIN, 0};
+    int rc;
+    do
+        rc = ::poll(&p, 1, timeoutMs);
+    while (rc < 0 && errno == EINTR);
+    if (rc <= 0)
+        return false;
+    return ::read(fd, &out, sizeof out) == static_cast<ssize_t>(sizeof out);
+}
+} // namespace
+
 // Real process, real filesystem, real clock, SIGKILL. Uses fork(): the child never starts threads and
 // leaves via _exit, so it is safe under ASan/TSan as long as the parent test binary is single-threaded
 // at the fork point (Catch2 runs tests on the main thread).
@@ -356,50 +504,65 @@ TEST_CASE("mirror_sigkill_window")
         int pfd[2];
         REQUIRE(::pipe(pfd) == 0);
         const pid_t pid = ::fork();
-        REQUIRE(pid >= 0);
+        if (pid < 0)
+        {
+            ::close(pfd[0]);
+            ::close(pfd[1]);
+            FAIL("fork failed");
+        }
         if (pid == 0)
         {
             ::close(pfd[0]);
-            PosixFileSystem pfs;
-            SteadyClock clock;
-            SessionMirror m(dir, pfs, clock, 20ms);
-            uint64_t reported = 0;
-            for (uint64_t r = 1;; )
+            ::alarm(30); // never outlive a stuck parent
+            try
             {
-                if (r <= kEdits)
+                PosixFileSystem pfs;
+                SteadyClock clock;
+                SessionMirror m(dir, pfs, clock, 20ms);
+                uint64_t reported = 0;
+                const auto deadline = std::chrono::steady_clock::now() + 25s;
+                for (uint64_t r = 1; std::chrono::steady_clock::now() < deadline;)
                 {
-                    m.noteChanged(stateAt(r));
-                    ++r;
-                    if ((r - 1) % 5 == 0)
-                        std::this_thread::sleep_for(45ms); // idle longer than the debounce
-                    else
-                        std::this_thread::sleep_for(3ms);
+                    if (r <= kEdits)
+                    {
+                        m.noteChanged(stateAt(r));
+                        ++r;
+                        if ((r - 1) % 5 == 0)
+                            std::this_thread::sleep_for(45ms); // idle longer than the debounce
+                        else
+                            std::this_thread::sleep_for(3ms);
+                    }
+                    m.tick();
+                    if (auto d = m.latestRevision(keyOf(1)); d && *d > reported)
+                    {
+                        reported = *d;
+                        if (::write(pfd[1], &reported, sizeof reported) != static_cast<ssize_t>(sizeof reported))
+                            ::_exit(2);
+                    }
+                    if (r > kEdits)
+                        std::this_thread::sleep_for(2ms);
                 }
-                m.tick();
-                if (auto d = m.latestRevision(keyOf(1)); d && *d > reported)
-                {
-                    reported = *d;
-                    if (::write(pfd[1], &reported, sizeof reported) != static_cast<ssize_t>(sizeof reported))
-                        ::_exit(2);
-                }
-                if (r > kEdits)
-                    std::this_thread::sleep_for(2ms);
             }
+            catch (...)
+            {
+                ::_exit(3);
+            }
+            ::_exit(0);
         }
         ::close(pfd[1]);
+        ChildGuard child;
+        child.pid = pid;
+        child.rfd = pfd[0];
         uint64_t durable = 0, v = 0;
         const uint64_t goal = mode == 0 ? 10 : kEdits;
         while (durable < goal)
         {
-            const ssize_t n = ::read(pfd[0], &v, sizeof v);
-            REQUIRE(n == static_cast<ssize_t>(sizeof v));
+            REQUIRE(readU64(child.rfd, v, 10000));
             durable = v;
         }
         ::kill(pid, SIGKILL);
-        int status = 0;
-        REQUIRE(::waitpid(pid, &status, 0) == pid);
-        CHECK(WIFSIGNALED(status));
-        ::close(pfd[0]);
+        child.reap();
+        CHECK(WIFSIGNALED(child.status));
 
         PosixFileSystem pfs;
         SteadyClock clock;

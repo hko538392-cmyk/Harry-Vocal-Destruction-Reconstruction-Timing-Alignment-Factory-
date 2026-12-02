@@ -52,13 +52,13 @@ void PosixFileSystem::writeFile(const std::filesystem::path& p, const std::vecto
     }
 }
 
-void PosixFileSystem::syncPath(const std::filesystem::path& p, bool dir)
+void PosixFileSystem::syncPath(const std::filesystem::path& p, bool dir, SyncMode mode)
 {
     Fd f(::open(p.c_str(), O_RDONLY | (dir ? O_DIRECTORY : 0)));
     if (f.fd < 0)
         fail("open (for fsync)", p);
 #ifdef F_FULLFSYNC
-    if (fullSync_ && ::fcntl(f.fd, F_FULLFSYNC) == 0)
+    if (mode == SyncMode::Full && ::fcntl(f.fd, F_FULLFSYNC) == 0)
         return;
     // F_FULLFSYNC unsupported on this filesystem (e.g. some network/FUSE mounts): fall through to fsync.
 #endif
@@ -66,8 +66,9 @@ void PosixFileSystem::syncPath(const std::filesystem::path& p, bool dir)
         fail("fsync", p);
 }
 
-void PosixFileSystem::fsyncFile(const std::filesystem::path& p) { syncPath(p, false); }
-void PosixFileSystem::fsyncDir(const std::filesystem::path& dir) { syncPath(dir, true); }
+void PosixFileSystem::fsyncFile(const std::filesystem::path& p, SyncMode mode) { syncPath(p, false, mode); }
+void PosixFileSystem::fsyncDir(const std::filesystem::path& dir, SyncMode mode) { syncPath(dir, true, mode); }
+void PosixFileSystem::remove(const std::filesystem::path& p) noexcept { ::unlink(p.c_str()); }
 
 void PosixFileSystem::rename(const std::filesystem::path& from, const std::filesystem::path& to)
 {
