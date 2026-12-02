@@ -66,7 +66,10 @@ using SampleFetch = std::function<void(int64_t localIndex, size_t count, float* 
 ///    train is Creak; a stretch between two voiced runs that fails that test is still Creak when it
 ///    holds low-rate (20-90 Hz), sharp-onset pulses as loud as its neighbours (conservative: irregular,
 ///    shimmery or breathy fry is shifted with its note; sibilants, breaths and "h" are noise and fail
-///    it); otherwise each frame is Breath (quiet) or Unvoiced (loud), with hysteresis;
+///    it); a pulse is never a sustained high-band burst, and in the fallback a pulse within 3 ms of the
+///    stretch's ends (often the neighbouring voice's edge pulse) counts for the rhythm only, with at
+///    least two pulses inside (task 6.8: a voiceless stop between syllables is never creak); otherwise
+///    each frame is Breath (quiet) or Unvoiced (loud), with hysteresis;
 /// 4. segments shorter than 20 ms are absorbed into a neighbour, except that a short aperiodic
 ///    segment between shiftable neighbours is widened instead (a consonant is never shifted);
 /// 5. every boundary is re-placed at ~1 ms resolution by a two-level least-squares fit of energy and

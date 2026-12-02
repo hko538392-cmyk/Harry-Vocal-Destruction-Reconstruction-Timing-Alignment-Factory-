@@ -578,7 +578,9 @@ TEST_CASE("corpus_subrange_equals_whole", "[corpus]")
     // classified whole and in 0.6 s sub-ranges every 0.245 s (the track covers everything, so the only
     // difference is the segmenter's own label context). Mismatching ranges and the summed mismatching
     // time must not exceed base c3e3a11 (which already differs where a decision run longer than the
-    // context crosses a range edge, see Segments.h).
+    // context crosses a range edge, see Segments.h). Task 6.8 (fry pulses must be glottal): p02's base
+    // range at 19.6 s no longer differs; times are compared with half a millisecond of slack (summed
+    // sample counts in double, well under one 1 ms refinement step).
     const auto corpus = readRealVoiceCorpus(std::string(HVDA_TESTS_SOURCE_DIR) + "/corpus.local.json");
     if (corpus.empty())
         SKIP("tests/corpus.local.json absent (internal corpus not available)");
@@ -588,7 +590,8 @@ TEST_CASE("corpus_subrange_equals_whole", "[corpus]")
         double maxSec;
     };
     const std::map<std::string, SubPins> pins = {
-        {"p01", {2, 0.103}}, {"p02", {1, 0.053}}, {"p04", {0, 0.0}}, {"p05", {0, 0.0}}}; // base: 2 / 0.102, 1 / 0.0525, 0, 0
+        {"p01", {2, 0.102}}, {"p02", {0, 0.0}}, {"p04", {0, 0.0}}, {"p05", {0, 0.0}}}; // base: 2 / 0.102, 1 / 0.0525, 0, 0
+    constexpr double kSecSlack = 0.0005;
     int evaluated = 0;
     for (const auto& [id, path] : corpus)
     {
@@ -636,7 +639,7 @@ TEST_CASE("corpus_subrange_equals_whole", "[corpus]")
         std::printf("METRIC corpus_subrange %s mismatching ranges %d, %.3f s\n", id.c_str(), ranges, sec);
         CAPTURE(ranges, sec);
         CHECK(ranges <= pin->second.maxRanges);
-        CHECK(sec <= pin->second.maxSec);
+        CHECK(sec <= pin->second.maxSec + kSecSlack);
     }
     if (evaluated == 0)
         FAIL("tests/corpus.local.json lists none of the pinned ids (p01, p02, p04, p05): nothing was evaluated");
