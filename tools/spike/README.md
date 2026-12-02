@@ -35,3 +35,20 @@ cut to each passage, plus the matching cut of `preview_v2` as `v2ref` when prese
 `pitch` (shift / correct, blind pairs), `align`, `trackerr`. Usage, outputs and the listening procedure are in
 `tools/spike/listening/README.md`; results go in `tools/spike/listening/FINDINGS.md`. The logic is the library
 `hvda_spike_lib`, which `tests/spike/spike_cli_test.cpp` (`spike_cli_outputs`) drives directly.
+Correct mode uses `hvda::humanizedCorrection` (`dsp/include/hvda/engine/Humanize.h`).
+
+## hvda_humanize
+
+Humanize diagnostics (task 6.9): renders each take at +/-200 c and in correct mode (legacy map, the
+humanized map and map isolations) through the production chain and measures, over Voiced segments, the
+output against its original: f0 error after the intended shift, mark-based and picker-independent jitter,
+shimmer, vibrato / micro-pitch / drift, voiced level, aperiodicity per band (0-2 / 2-5 / 5-10 kHz), 2-8 kHz
+period repetition, HF crest, spectral-flux spikes, and the correct-mode map's short-note pull and join
+slope / curvature. Engine isolation variants: grain2, grain3, nolevel, noformant; Signalsmith reference.
+
+    build/tools/spike/hvda_humanize [--list=tools/spike/preview_inputs.local.txt] [--out=diag_v6] [--seconds=30]
+                                    [--ids=p01,p05] [--variants=base,grain2,signalsmith,identity] [--no-wav]
+
+- Writes `humanize_pNN.md` (and WAVs unless `--no-wav`) under `tools/spike/out/<out>/` (git-ignored).
+- `HVDA_PROBE=t0,t1` prints per-frame flux, `HVDA_SPIKES=1` flux-spike times, `HVDA_ACF=1` the
+  consecutive-period-distance autocorrelation (stderr).
