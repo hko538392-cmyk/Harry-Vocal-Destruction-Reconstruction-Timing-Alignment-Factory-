@@ -100,6 +100,20 @@ bool EditList::redo()
     return true;
 }
 
+EditList EditList::fromParts(std::vector<EditOp> ops, std::vector<EditOp> redo, uint64_t lastSeq, uint64_t revision)
+{
+    EditList l;
+    for (const auto& o : ops)
+        lastSeq = std::max(lastSeq, o.seq);
+    for (const auto& o : redo)
+        lastSeq = std::max(lastSeq, o.seq);
+    l.ops_ = std::move(ops);
+    l.redo_ = std::move(redo);
+    l.lastSeq_ = lastSeq;
+    l.revision_ = revision;
+    return l;
+}
+
 std::vector<EditOp> EditList::diffSince(uint64_t seq) const
 {
     std::vector<EditOp> out;
