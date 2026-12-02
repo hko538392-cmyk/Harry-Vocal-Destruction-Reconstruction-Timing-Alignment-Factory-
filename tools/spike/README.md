@@ -29,3 +29,9 @@ cut to each passage, plus the matching cut of `preview_v2` as `v2ref` when prese
 - Reads `tools/spike/out/preview/pNN__orig.wav`; writes `fastpass.md` and WAVs under `tools/spike/out/<out>/`.
 - `--at` fixes the passage starts (seconds) instead of searching; `--probe` prints per-frame tracker /
   periodicity data for [t0, t1] and renders nothing.
+
+## hvda_spike (M0 gate)
+
+`pitch` (shift / correct, blind pairs), `align`, `trackerr`. Usage, outputs and the listening procedure are in
+`tools/spike/listening/README.md`; results go in `tools/spike/listening/FINDINGS.md`. The logic is the library
+`hvda_spike_lib`, which `tests/spike/spike_cli_test.cpp` (`spike_cli_outputs`) drives directly.

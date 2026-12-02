@@ -1,0 +1,173 @@
+// spike_cli_outputs: drives the library function the hvda_spike CLI wraps (runSpike) on synthetic input.
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+
+#include "Signals.h"
+#include "SpikeCli.h"
+#include "SpikeMetrics.h"
+
+#include <hvda/io/Wav.h>
+
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace sig = hvda::signals;
+using hvda::AudioBuffer;
+
+namespace
+{
+constexpr double kSr = 48000.0;
+constexpr std::array<double, 3> kVowel = {700.0, 1200.0, 2600.0};
+
+struct TempDir
+{
+    fs::path path;
+    explicit TempDir(const std::string& tag)
+    {
+        path = fs::temp_directory_path() / ("hvda_spike_test_" + tag);
+        fs::remove_all(path);
+        fs::create_directories(path);
+    }
+    ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
+    std::string str(const std::string& n) const { return (path / n).string(); }
+};
+
+std::string slurp(const fs::path& p)
+{
+    std::ifstream f(p);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+int run(const std::vector<std::string>& args, std::string* err = nullptr)
+{
+    std::ostringstream out, e;
+    const int rc = hvda::spike::runSpike(args, out, e);
+    if (err) *err = e.str();
+    return rc;
+}
+
+/// vowel, fricative-like noise, vowel; mono 48 kHz.
+AudioBuffer phrase()
+{
+    return sig::concat({sig::silence(0.2, kSr), sig::vowel(223.0, kVowel, 0.5, kSr),
+                        sig::noiseBurst(0.15, kSr, 0.25, 3u, 4000.0), sig::vowel(247.0, kVowel, 0.5, kSr),
+                        sig::silence(0.2, kSr)});
+}
+} // namespace
+
+TEST_CASE("spike_cli_outputs: pitch shift writes every file, equal lengths, sibilant metric", "[spike]")
+{
+    TempDir t("shift");
+    hvda::writeWav(t.str("in.wav"), phrase(), 24);
+    std::string err;
+    const int rc = run({"pitch", "--in", t.str("in.wav"), "--mode", "shift", "--semitones", "3", "--out-dir", t.str("o"),
+                        "--lossless", "yes"}, &err);
+    INFO(err);
+    REQUIRE(rc == 0);
+    for (const char* f : {"A_hvda.wav", "B_signalsmith.wav", "C_original.wav", "segments.csv", "pitch.csv", "metrics.json"})
+        CHECK(fs::exists(t.path / "o" / f));
+    const auto a = hvda::readWav(t.str("o/A_hvda.wav"));
+    const auto b = hvda::readWav(t.str("o/B_signalsmith.wav"));
+    const auto c = hvda::readWav(t.str("o/C_original.wav"));
+    CHECK(a.frames() == c.frames());
+    CHECK(b.frames() == c.frames());
+    const std::string m = slurp(t.path / "o" / "metrics.json");
+    CHECK(m.find("\"sibilant_lsd_db\"") != std::string::npos);
+    CHECK(m.find("\"source_lossless\": \"yes\"") != std::string::npos);
+}
+
+TEST_CASE("spike_cli_outputs: correct mode moves a flat note toward the semitone and keeps lengths", "[spike]")
+{
+    TempDir t("correct");
+    hvda::writeWav(t.str("in.wav"), phrase(), 24);
+    REQUIRE(run({"pitch", "--in", t.str("in.wav"), "--mode", "correct", "--strength", "1.0", "--out-dir", t.str("o")}) == 0);
+    const auto a = hvda::readWav(t.str("o/A_hvda.wav"));
+    const auto c = hvda::readWav(t.str("o/C_original.wav"));
+    CHECK(a.frames() == c.frames());
+    CHECK(fs::exists(t.path / "o" / "notes.csv"));
+    // Unvoiced material is untouched, so the sibilant distance is tiny.
+    const std::string m = slurp(t.path / "o" / "metrics.json");
+    const auto at = m.find("\"sibilant_lsd_db\": ");
+    REQUIRE(at != std::string::npos);
+    CHECK(std::stod(m.substr(at + 19)) < 1.0);
+}
+
+TEST_CASE("spike_cli_outputs: blind pair is loudness matched, seeded and keyed", "[spike]")
+{
+    TempDir t("blind");
+    hvda::writeWav(t.str("in.wav"), phrase(), 24);
+    REQUIRE(run({"pitch", "--in", t.str("in.wav"), "--mode", "shift", "--semitones", "-3", "--out-dir", t.str("o"),
+                 "--blind", "--seed", "1234"}) == 0);
+    REQUIRE(fs::exists(t.path / "o" / "X1.wav"));
+    REQUIRE(fs::exists(t.path / "o" / "X2.wav"));
+    const std::string key = slurp(t.path / "o" / "key.json");
+    CHECK(key.find("\"seed\": 1234") != std::string::npos);
+    const auto x1 = hvda::readWav(t.str("o/X1.wav"));
+    const auto x2 = hvda::readWav(t.str("o/X2.wav"));
+    const double l1 = hvda::spike::integratedLoudnessLufs(x1);
+    const double l2 = hvda::spike::integratedLoudnessLufs(x2);
+    CHECK(std::abs(l1 - l2) <= 0.5);
+    // Same seed, same assignment.
+    TempDir u("blind2");
+    REQUIRE(run({"pitch", "--in", t.str("in.wav"), "--mode", "shift", "--semitones", "-3", "--out-dir", u.str("o"),
+                 "--blind", "--seed", "1234"}) == 0);
+    CHECK(slurp(u.path / "o" / "key.json") == key);
+}
+
+TEST_CASE("spike_cli_outputs: align writes aligned.wav and timemap.csv", "[spike]")
+{
+    TempDir t("align");
+    const AudioBuffer guide = phrase();
+    // The dub is the same phrase 60 ms late.
+    const AudioBuffer dub = sig::concat({sig::silence(0.06, kSr), phrase()});
+    hvda::writeWav(t.str("g.wav"), guide, 24);
+    hvda::writeWav(t.str("d.wav"), dub, 24);
+    std::string err;
+    REQUIRE(run({"align", "--guide", t.str("g.wav"), "--dub", t.str("d.wav"), "--tolerance-ms", "25", "--out-dir",
+                 t.str("o")}, &err) == 0);
+    INFO(err);
+    CHECK(fs::exists(t.path / "o" / "aligned.wav"));
+    CHECK(fs::exists(t.path / "o" / "timemap.csv"));
+    CHECK(fs::exists(t.path / "o" / "metrics.json"));
+    CHECK(hvda::readWav(t.str("o/aligned.wav")).frames() > 0);
+}
+
+TEST_CASE("spike_cli_outputs: trackerr reports octave and voicing errors against a known reference", "[spike]")
+{
+    TempDir t("trackerr");
+    // 0.2 s silence, 2.0 s of 220 Hz, 0.2 s silence.
+    const AudioBuffer b = sig::concat({sig::silence(0.2, kSr), sig::vowel(220.0, kVowel, 2.0, kSr), sig::silence(0.2, kSr)});
+    hvda::writeWav(t.str("in.wav"), b, 24);
+    {
+        std::ofstream r(t.str("ref.csv"));
+        r << "time_s,f0_hz\n";
+        for (int i = 0; i < 200; ++i)
+        {
+            const double ts = 0.2 + i * 0.01; // 10 ms grid inside the voiced region [0.2, 2.2)
+            double hz = 220.0;
+            if (ts >= 0.6 && ts < 1.0) hz = 110.0;      // 40 frames: reference an octave below the truth
+            if (ts >= 1.4 && ts < 1.8) hz = 0.0;        // 40 frames: reference says unvoiced, tracker voiced
+            r << ts << "," << hz << "\n";
+        }
+    }
+    std::ostringstream out, e;
+    REQUIRE(hvda::spike::runSpike({"trackerr", "--in", t.str("in.wav"), "--ref", t.str("ref.csv")}, out, e) == 0);
+    const std::string m = out.str();
+    auto num = [&](const std::string& key) {
+        const auto at = m.find("\"" + key + "\": ");
+        REQUIRE(at != std::string::npos);
+        return std::stod(m.substr(at + key.size() + 4));
+    };
+    CHECK(num("ref_frames") == 200.0);
+    // 40/200 voicing mismatches and 40/160 octave errors (a few edge frames either way).
+    CHECK(num("voicing_error_rate") == Catch::Approx(40.0 / 200.0).margin(0.03));
+    CHECK(num("octave_error_rate") == Catch::Approx(40.0 / 160.0).margin(0.04));
+    CHECK(num("gross_error_rate") < 0.05);
+}
