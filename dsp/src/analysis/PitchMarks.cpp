@@ -438,8 +438,11 @@ struct PulseEvidence
             std::sort(v.begin(), v.end());
             return v[v.size() / 2];
         };
-        return median(crest) >= kMinCrest && median(clarity) >= kPulseClarity;
+        medCrest = median(crest);
+        medClarity = median(clarity);
+        return medCrest >= kMinCrest && medClarity >= kPulseClarity;
     }
+    double medCrest = 0.0, medClarity = 0.0;
 };
 
 /// Creak: the creak's own (low-rate, irregular) pulses, independent of the tracker: residual-envelope
@@ -513,6 +516,12 @@ void append(std::vector<int64_t>& out, const std::vector<int64_t>& add)
 
 PitchMarks findPitchMarks(const float* mono, size_t n, double sr, const PitchTrack& track,
                           const std::vector<Segment>& segments)
+{
+    return findPitchMarks(mono, n, sr, track, segments, nullptr);
+}
+
+PitchMarks findPitchMarks(const float* mono, size_t n, double sr, const PitchTrack& track,
+                          const std::vector<Segment>& segments, std::vector<PitchMarkRunInfo>* runs, bool forceGlottal)
 {
     PitchMarks result;
     if (!mono || n == 0 || sr <= 0.0)
@@ -588,7 +597,9 @@ PitchMarks findPitchMarks(const float* mono, size_t n, double sr, const PitchTra
             // either way. (Forcing glottal marks on a non-pulsed Voiced segment next to creak was
             // tried and rejected: in breathy voice the per-period residual peak wanders by up to half
             // a period, which is far worse for PSOLA than one bounded phase step at the join.)
-            const bool glottal = evidence.pulsed();
+            const bool glottal = evidence.pulsed() || forceGlottal;
+            if (runs)
+                runs->push_back({runLo, runHi, glottal, !evidence.crest.empty(), evidence.medCrest, evidence.medClarity});
             for (auto& part : parts)
             {
                 if (!glottal && part.pt.valid())

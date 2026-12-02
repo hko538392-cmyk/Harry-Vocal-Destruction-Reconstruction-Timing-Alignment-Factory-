@@ -496,9 +496,13 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
         zone[k] = std::min(F, (rigid.B1 - rigid.B0) / std::max(1, sides));
     }
 
+    auto* dbg = debug_.stats;
+    const double ws = debug_.windowScale;
     for (size_t ri = 0; ri < regions.size(); ++ri)
     {
         const Region& r = regions[ri];
+        if (dbg)
+            dbg->regions.push_back({r.a, r.b, r.B0, r.B1, r.shift, false, 0, 0, 0, zone[ri], zone[ri + 1]});
         if (!r.shift)
         {
             const int64_t zIn = (ri > 0 && regions[ri - 1].shift) ? zone[ri] : 0;
@@ -551,9 +555,18 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
                 {
                     const auto k = std::max<int64_t>(2, std::llround(d / local));
                     for (int64_t q = 1; q < k; ++q)
+                    {
                         G.push_back(M[i] + d * static_cast<double>(q) / static_cast<double>(k));
+                        if (dbg)
+                        {
+                            dbg->gapMarkPos.push_back(G.back());
+                            ++dbg->regions.back().gapMarks;
+                        }
+                    }
                 }
             }
+            if (dbg)
+                dbg->regions.back().realMarks = static_cast<int>(M.size());
             if (G.size() < 2)
             {
                 // No usable marks: a fixed global grid, time-stretch only.
@@ -565,6 +578,7 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
                 if (G.size() < 2)
                     G.push_back(G.back() + static_cast<double>(P));
             }
+            const size_t coreMarks = G.size();
             const double p0 = G[1] - G[0];
             const double reachLo = static_cast<double>(r.a - zPrev) - kEdgePeriods * p0;
             int guard = 0;
@@ -578,12 +592,20 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
             guard = 0;
             while (G.back() < reachHi && guard++ < 4096)
                 G.push_back(G.back() + pn);
+            if (dbg)
+            {
+                dbg->regions.back().noPitch = noPitch;
+                dbg->regions.back().edgeMarks = static_cast<int>(G.size() - coreMarks);
+            }
         }
         double maxInterval = 0.0;
         for (size_t i = 1; i < G.size(); ++i)
             maxInterval = std::max(maxInterval, G[i] - G[i - 1]);
         const auto halfL = [&](size_t i) { return i > 0 ? G[i] - G[i - 1] : G[1] - G[0]; };
         const auto halfR = [&](size_t i) { return i + 1 < G.size() ? G[i + 1] - G[i] : G[i] - G[i - 1]; };
+        // Grain window half-lengths (debug windowScale; 1 in production).
+        const auto winL = [&](size_t i) { return ws * halfL(i); };
+        const auto winR = [&](size_t i) { return ws * halfR(i); };
 
         // --- synthesis marks, walked out from the anchor over the whole region (never from the
         // requested range). Step = the selected mark's own period / ratio: at ratio 1 this walks the
@@ -591,7 +613,7 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
         std::vector<Grain> grains;
         {
             const double zoneLo = static_cast<double>(r.B0 - zPrev), zoneHi = static_cast<double>(r.B1 + zNext);
-            const double stopLo = zoneLo - maxInterval, stopHi = zoneHi + maxInterval;
+            const double stopLo = zoneLo - ws * maxInterval, stopHi = zoneHi + ws * maxInterval;
             const auto nearest = [&](double u) {
                 auto k = static_cast<size_t>(std::upper_bound(G.begin(), G.end(), u) - G.begin());
                 k = std::clamp<size_t>(k == 0 ? 0 : k - 1, 0, G.size() - 2);
@@ -606,7 +628,7 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
                 return std::exp2(c / 1200.0);
             };
             const auto touches = [&](const Grain& g) {
-                return g.t + halfR(g.idx) > zoneLo && g.t - halfL(g.idx) < zoneHi;
+                return g.t + winR(g.idx) > zoneLo && g.t - winL(g.idx) < zoneHi;
             };
             const double tA = outOf(r, time, G[anchor]);
             const size_t cap = 64 + 64 * (G.size() + static_cast<size_t>((stopHi - stopLo) / std::max(1.0, G[1] - G[0])));
@@ -677,7 +699,7 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
         // Grains touching the extended range; accumulated in ascending grain order whatever the range.
         std::vector<Grain> live;
         for (const auto& g : grains)
-            if (g.t + halfR(g.idx) > static_cast<double>(elo) && g.t - halfL(g.idx) < static_cast<double>(ehi))
+            if (g.t + winR(g.idx) > static_cast<double>(elo) && g.t - winL(g.idx) < static_cast<double>(ehi))
                 live.push_back(g);
 
         // --- source span needed (grain reads, level windows, local-mean reads incl. rigid zones) ---
@@ -759,7 +781,7 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
             {
                 const auto& g = live[gi];
                 const auto& T = gt[gi];
-                const double L = halfL(g.idx), R = halfR(g.idx);
+                const double L = winL(g.idx), R = winR(g.idx);
                 const int64_t n0 = std::max(elo, static_cast<int64_t>(std::floor(g.t - L)) + 1);
                 const int64_t n1 = std::min(ehi, static_cast<int64_t>(std::ceil(g.t + R)));
                 for (int64_t t = n0; t < n1; ++t)
@@ -835,6 +857,13 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
             // Ratio exactly 1 across the kernel (pure stretch, no-marks fallback): grains overlap in
             // phase, so the level is already right; leave it bit-for-bit unscaled.
             gsm[k] = unity ? 1.0 : acc / wsum;
+            if (debug_.disableLevelMatch)
+                gsm[k] = 1.0;
+            if (dbg)
+            {
+                const double rw = std::sqrt((eSrc[k] + kLevelEps) / (eOut[k] + kLevelEps));
+                dbg->gains.push_back({grains[k].t, rw, gsm[k], rw < kLevelMinGain || rw > kLevelMaxGain, grains[k].unity});
+            }
         }
         const auto gainAt = [&](double t) {
             if (need0 >= need1)

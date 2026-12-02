@@ -10,6 +10,40 @@
 
 namespace hvda
 {
+/// Diagnostic-only output of GrainEngine::process (filled when GrainEngineDebugOptions::stats is set).
+struct GrainEngineDebugStats
+{
+    struct Gain
+    {
+        double t;         ///< output position of the synthesis mark
+        double raw;       ///< unclamped sqrt(E_src / E_out)
+        double smoothed;  ///< gain actually applied at the mark
+        bool clamped;     ///< raw outside [-12, +12] dB
+        bool unity;       ///< ratio exactly 1 here
+    };
+    struct Region
+    {
+        int64_t a, b, B0, B1;
+        bool shift;
+        bool noPitch;     ///< < 2 marks: fixed 5 ms grid at ratio 1
+        int realMarks;
+        int gapMarks;     ///< interpolated virtual marks (missed-mark bridging)
+        int edgeMarks;    ///< virtual marks extended past the region edges
+        int64_t zoneIn, zoneOut; ///< crossfade zone lengths into the rigid neighbours
+    };
+    std::vector<Gain> gains;
+    std::vector<double> gapMarkPos; ///< source positions of interpolated (gap) virtual marks
+    std::vector<Region> regions;
+};
+
+/// Diagnostic-only switches. The defaults reproduce production behaviour exactly.
+struct GrainEngineDebugOptions
+{
+    bool disableLevelMatch = false; ///< apply gain 1 instead of the level-match gain
+    double windowScale = 1.0;       ///< grain half-lengths x this (1.5 = three-period grains)
+    GrainEngineDebugStats* stats = nullptr;
+};
+
 /// TD-PSOLA render engine: applies a PitchMap and a TimeMap to source audio, using the analysis
 /// cache (pitch marks + segments) for grain placement.
 ///
@@ -69,8 +103,12 @@ public:
     int64_t outputLength(const AudioBuffer& in, const std::vector<Segment>& segments, const PitchMap& pitch,
                          const TimeMap& time) const;
 
+    /// Diagnostic tools only (tools/spike/diagnose); never set in production.
+    void setDebugOptions(const GrainEngineDebugOptions& o) { debug_ = o; }
+
 private:
     double sr_;
+    GrainEngineDebugOptions debug_{};
     int64_t lfBin_;               ///< local-mean bin size (~1 ms)
     std::vector<double> lfTaps_;  ///< zero-phase lowpass over local-mean bins
 };
