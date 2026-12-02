@@ -89,6 +89,7 @@ struct BoundNoteEdit
 {
     NoteEdit edit;
     bool bound = true;
+    uint64_t seq = 0; ///< recency of the edit (op seq when replayed from an EditList); the higher one wins a rebind conflict
 };
 
 /// The set of per-note edits, one per anchor. Edits are never dropped by rebind(); those that find no
@@ -100,8 +101,9 @@ public:
     /// Ops with an unrecognised payload are skipped.
     static NoteEditStore fromEditList(const EditList& list);
 
-    /// Inserts, or replaces the edit with an equal anchor. The result is bound.
-    void set(const NoteEdit& edit);
+    /// Inserts, or replaces the edit with an equal anchor. The result is bound. `seq` is its recency
+    /// (0 = newer than everything set so far).
+    void set(const NoteEdit& edit, uint64_t seq = 0);
     const std::vector<BoundNoteEdit>& edits() const { return edits_; }
     std::size_t unboundCount() const;
 
@@ -109,9 +111,12 @@ public:
     /// at least 50% of the anchor's length (the note with the largest overlap if several qualify, the
     /// earliest on a tie); its anchor becomes that note's range. Otherwise it keeps its anchor and is
     /// flagged unbound (and may bind again on a later rebind). Edits with an empty anchor never bind.
+    /// If several edits would bind to the same note, only the most recent (highest seq) binds; the others
+    /// are kept and flagged unbound, so anchors stay unique.
     void rebind(const std::vector<CrudeNote>& notes);
 
 private:
     std::vector<BoundNoteEdit> edits_;
+    uint64_t lastSeq_ = 0;
 };
 } // namespace hvda

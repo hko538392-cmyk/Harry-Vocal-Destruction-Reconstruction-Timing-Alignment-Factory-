@@ -55,7 +55,11 @@ public:
     void restore(const SessionState& state, const IdRemap& remap);
     /// Partial restore, for a host that restores only some regions: only modifications whose id in
     /// `state` (before remapping) satisfies `filter` are applied; they replace the same (remapped) id if
-    /// present and are added otherwise. All other modifications are left as they are.
+    /// present and are added otherwise. All other modifications are left as they are, and so are their edits:
+    /// if the restored modification's group still has live members that were in the same group in `state`,
+    /// it rejoins that live group and the live edits win (take edits stay shared; nothing is rolled back
+    /// for the others). If the group id is live but unrelated, the restored modification gets a fresh
+    /// group holding the restored edits.
     void restore(const SessionState& state, const IdRemap& remap, const std::function<bool(const std::string&)>& filter);
 
     static constexpr uint32_t kSchemaVersion = 1;

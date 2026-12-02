@@ -115,19 +115,22 @@ NoteEditStore NoteEditStore::fromEditList(const EditList& list)
     for (const auto& op : list.ops())
         if (op.type == OpType::SetNote)
             if (auto e = decodeSetNote(op.payload))
-                s.set(*e);
+                s.set(*e, op.seq);
     return s;
 }
 
-void NoteEditStore::set(const NoteEdit& edit)
+void NoteEditStore::set(const NoteEdit& edit, uint64_t seq)
 {
+    if (seq == 0)
+        seq = lastSeq_ + 1;
+    lastSeq_ = std::max(lastSeq_, seq);
     for (auto& b : edits_)
         if (b.edit.anchor == edit.anchor)
         {
-            b = {edit, true};
+            b = {edit, true, seq};
             return;
         }
-    edits_.push_back({edit, true});
+    edits_.push_back({edit, true, seq});
 }
 
 std::size_t NoteEditStore::unboundCount() const
@@ -137,28 +140,33 @@ std::size_t NoteEditStore::unboundCount() const
 
 void NoteEditStore::rebind(const std::vector<CrudeNote>& notes)
 {
-    for (auto& b : edits_)
+    std::vector<const CrudeNote*> target(edits_.size(), nullptr);
+    for (std::size_t i = 0; i < edits_.size(); ++i)
     {
-        const int64_t len = b.edit.anchor.end - b.edit.anchor.start;
-        const CrudeNote* best = nullptr;
+        const SampleRange& anchor = edits_[i].edit.anchor;
+        const int64_t len = anchor.end - anchor.start;
         int64_t bestOverlap = 0;
         if (len > 0)
             for (const auto& n : notes)
             {
-                const int64_t o = overlap(b.edit.anchor, n.range);
+                const int64_t o = overlap(anchor, n.range);
                 if (2 * o >= len && o > bestOverlap)
                 {
-                    best = &n;
+                    target[i] = &n;
                     bestOverlap = o;
                 }
             }
-        if (best)
-        {
-            b.edit.anchor = best->range;
-            b.bound = true;
-        }
-        else
-            b.bound = false;
+    }
+    // One edit per note: the most recent claimant wins, the rest stay unbound.
+    for (std::size_t i = 0; i < edits_.size(); ++i)
+        for (std::size_t j = 0; j < edits_.size() && target[i]; ++j)
+            if (j != i && target[j] == target[i] && edits_[j].seq > edits_[i].seq)
+                target[i] = nullptr;
+    for (std::size_t i = 0; i < edits_.size(); ++i)
+    {
+        edits_[i].bound = target[i] != nullptr;
+        if (target[i])
+            edits_[i].edit.anchor = target[i]->range;
     }
 }
 } // namespace hvda

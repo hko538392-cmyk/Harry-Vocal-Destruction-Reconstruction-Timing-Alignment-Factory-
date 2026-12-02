@@ -38,22 +38,49 @@ TEST_CASE("docmodel_clone_shares_until_unique")
     REQUIRE(m.sharedGroupId("C") != m.sharedGroupId("A"));
 }
 
-TEST_CASE("docmodel_recomp_keeps_edits")
+TEST_CASE("docmodel_region_churn_is_out_of_scope")
+{
+    // Regions are not part of this model: destroying and recreating regions over a modification never
+    // calls into it, so nothing changes. (Re-announcing a known modification is a no-op too.)
+    DocumentModel m;
+    m.onModificationCreated("A", "src", std::nullopt);
+    m.editsFor("A").append(setNote(0, 10, 5));
+    const SessionState before = m.snapshot();
+    const uint64_t rev = m.revision();
+    m.onModificationCreated("A", "src", std::nullopt);
+    const SessionState after = m.snapshot();
+    REQUIRE(m.revision() == rev);
+    REQUIRE(after.revision == before.revision);
+    REQUIRE(after.modifications.size() == 1);
+    REQUIRE(after.modifications[0].edits.ops().size() == 1);
+    REQUIRE(after.modifications[0].edits.ops()[0].payload == before.modifications[0].edits.ops()[0].payload);
+}
+
+TEST_CASE("docmodel_destroyed_clone_leaves_group_edits")
 {
     DocumentModel m;
     m.onModificationCreated("A", "src", std::nullopt);
     m.editsFor("A").append(setNote(0, 10, 5));
-    // Regions are not modelled: destroying and recreating them over the modification never reaches the
-    // model. A host re-announcing the modification must not reset it either.
-    m.onModificationCreated("A", "src", std::nullopt);
-    REQUIRE(m.editsFor("A").ops().size() == 1);
-
-    // A group survives the destruction of one member, and a destroyed clone does not take edits away.
     m.onModificationCreated("B", "src", std::string("A"));
     m.onModificationDestroyed("A");
     REQUIRE_FALSE(m.contains("A"));
     REQUIRE(m.editsFor("B").ops().size() == 1);
     m.onModificationDestroyed("nonexistent");
+}
+
+TEST_CASE("docmodel_host_undo_of_delete_restores_edits")
+{
+    DocumentModel m;
+    m.onModificationCreated("A", "src", std::nullopt);
+    m.editsFor("A").append(setNote(0, 10, 5));
+    m.editsFor("A").append(setNote(10, 20, 6));
+    const SessionState saved = m.snapshot();
+    m.onModificationDestroyed("A");
+    REQUIRE_FALSE(m.contains("A"));
+    m.restore(saved, identity, [](const std::string& id) { return id == "A"; });
+    REQUIRE(m.contains("A"));
+    REQUIRE(m.sourceId("A") == "src");
+    REQUIRE(m.editsFor("A").ops().size() == 2);
 }
 
 TEST_CASE("docmodel_restore_remaps_ids")
@@ -114,4 +141,40 @@ TEST_CASE("docmodel_partial_restore_filter")
     REQUIRE(fresh.contains("A'"));
     REQUIRE_FALSE(fresh.contains("B'"));
     REQUIRE(fresh.editsFor("A'").ops().size() == 1);
+}
+
+TEST_CASE("docmodel_partial_restore_keeps_live_group_edits")
+{
+    DocumentModel m;
+    m.onModificationCreated("A", "src", std::nullopt);
+    m.onModificationCreated("B", "src", std::string("A"));
+    m.editsFor("A").append(setNote(0, 10, 1));
+    const SessionState saved = m.snapshot();
+    m.editsFor("B").append(setNote(10, 20, 2)); // shared with A
+    REQUIRE(m.editsFor("A").ops().size() == 2);
+
+    m.restore(saved, identity, [](const std::string& id) { return id == "A"; });
+    REQUIRE(m.sharedGroupId("A") == m.sharedGroupId("B"));
+    REQUIRE(m.editsFor("B").ops().size() == 2); // B's edits are not rolled back
+    REQUIRE(m.editsFor("A").ops().size() == 2); // and A shares them
+}
+
+TEST_CASE("docmodel_partial_restore_group_id_collision")
+{
+    // Two documents that both used the group id "grp-X" for unrelated groups.
+    DocumentModel src;
+    src.onModificationCreated("X", "s1", std::nullopt);
+    src.editsFor("X").append(setNote(0, 10, 1));
+    const SessionState saved = src.snapshot();
+
+    DocumentModel m;
+    m.onModificationCreated("X", "s2", std::nullopt); // live group "grp-X"
+    m.editsFor("X").append(setNote(5, 6, 9));
+    m.editsFor("X").append(setNote(6, 7, 9));
+    REQUIRE(m.sharedGroupId("X") == saved.modifications[0].sharedGroupId);
+    // Restore a different id carrying the colliding group id.
+    m.restore(saved, [](const std::string& id) { return id + "2"; }, [](const std::string&) { return true; });
+    REQUIRE(m.editsFor("X").ops().size() == 2);  // live group untouched
+    REQUIRE(m.editsFor("X2").ops().size() == 1); // restored edits
+    REQUIRE(m.sharedGroupId("X2") != m.sharedGroupId("X"));
 }

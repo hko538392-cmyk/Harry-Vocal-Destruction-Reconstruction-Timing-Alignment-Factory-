@@ -92,6 +92,13 @@ TEST_CASE("setnote_payload_round_trips")
     bad = bytes;
     bad.pop_back();
     REQUIRE_FALSE(decodeSetNote(bad).has_value());
+    REQUIRE_FALSE(decodeSetNote({}).has_value());
+    bad = bytes;
+    bad.push_back(0);
+    REQUIRE_FALSE(decodeSetNote(bad).has_value());
+    bad = bytes;
+    bad[0] = 0;
+    REQUIRE_FALSE(decodeSetNote(bad).has_value());
 }
 
 TEST_CASE("edit_rebinds_after_reanalysis")
@@ -133,6 +140,42 @@ TEST_CASE("edit_rebind_picks_largest_overlap_and_boundary")
     REQUIRE(rebound({{{40, 140}, 0.0f}, {{0, 70}, 0.0f}}).edit.anchor == SampleRange{0, 70});
     // 49 samples of 100 does not bind.
     REQUIRE_FALSE(rebound({{{51, 151}, 0.0f}}).bound);
+    // Two candidates each under 50%: unbound.
+    REQUIRE_FALSE(rebound({{{0, 40}, 0.0f}, {{60, 100}, 0.0f}}).bound);
+    // An exact 50/50 tie goes to the earlier note.
+    REQUIRE(rebound({{{0, 50}, 0.0f}, {{50, 100}, 0.0f}}).edit.anchor == SampleRange{0, 50});
+    // A split note binds to the larger fragment and the anchor is rewritten.
+    const auto split = rebound({{{0, 30}, 0.0f}, {{30, 100}, 0.0f}});
+    REQUIRE(split.bound);
+    REQUIRE(split.edit.anchor == SampleRange{30, 100});
+}
+
+TEST_CASE("edit_rebind_conflict_most_recent_wins")
+{
+    NoteEditStore s;
+    NoteEdit older, newer;
+    older.anchor = {0, 100};
+    older.pitchCents = 1;
+    newer.anchor = {10, 110};
+    newer.pitchCents = 2;
+    s.set(older);
+    s.set(newer);
+    s.rebind({{{0, 120}, 0.0f}});
+    REQUIRE(s.edits().size() == 2);
+    REQUIRE_FALSE(s.edits()[0].bound);
+    REQUIRE(s.edits()[0].edit.anchor == older.anchor);
+    REQUIRE(s.edits()[1].bound);
+    REQUIRE(s.edits()[1].edit.anchor == SampleRange{0, 120});
+    REQUIRE(s.unboundCount() == 1);
+
+    // Recency is the op seq, not position: re-setting the first edit makes it the winner.
+    NoteEditStore t;
+    t.set(older);
+    t.set(newer);
+    t.set(older);
+    t.rebind({{{0, 120}, 0.0f}});
+    REQUIRE(t.edits()[0].bound);
+    REQUIRE_FALSE(t.edits()[1].bound);
 }
 
 TEST_CASE("edit_unbound_kept_flagged")
