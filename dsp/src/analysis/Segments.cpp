@@ -122,6 +122,21 @@ constexpr double kLooseContrast = 7.0;
 /// (glottal pulses start abruptly; noise envelopes rise as slowly as they fall).
 constexpr double kLooseOnsetRatio = 0.12;
 constexpr double kOnsetSec = 0.003;
+/// A pulse (strict and fallback test) is a glottal pulse, never frication (task 6.8, design #1): a
+/// 2 ms block with at least kPulseMaxHf of its energy above kHfCutHz whose energy kOnsetSec before or
+/// after is still kBurstSustain of the peak is a release burst (synthetic stops: >= 0.9 high-band and
+/// flat over their 8-20 ms) and is skipped; formant-filtered fry pulses measure <= 0.1, and a bare
+/// impulse (flat spectrum) is not sustained, so both stay pulses. Without it a stop's burst plus the
+/// neighbouring vowels' edge pulses passed the strict test as a ~30 Hz train.
+constexpr double kPulseMaxHf = 0.5;
+constexpr double kBurstSustain = 0.25;
+/// Fallback pulses within kOnsetSec of the run's ends may be the neighbouring voice's last or first
+/// glottal pulse (sharp, loud, and their onset lies outside the run): they count for the rhythm (count,
+/// rate, gaps, span) but not as evidence of pulse shape (contrast and onset medians), and at least this
+/// many pulses must lie inside. Without it a voiceless stop between syllables passed as fry: the
+/// silent closure (bridged into activity) pulls the run median to ~0, and the two vowels' edge pulses
+/// carried the onset test for one aspiration bump between them (synthetic stops at 150 Hz, 7 of 36).
+constexpr int kLooseMinInterior = 2;
 /// Fallback rate window (median interval): fry runs ~20-70 Hz, and 30-45 % jitter makes the median
 /// interval read up to ~85 Hz for a 70 Hz fry; a run this irregular and this slow is not a vowel. Below
 /// 20 Hz the "pulses" of a short run are envelope bumps of noise rather than phonation.
@@ -827,6 +842,24 @@ private:
     }
 
     // ---- 3. aperiodic runs -----------------------------------------------------------------------------
+    /// High-band fraction of the 2 ms energy starting at micro-block k (micro-blocks k and k + 1).
+    double pulseHf(int64_t k) const
+    {
+        const auto i = static_cast<size_t>(k);
+        const double e = microE_[i] + microE_[i + 1];
+        return e > 1e-20 ? (microH_[i] + microH_[i + 1]) / e : 0.0;
+    }
+
+    /// Whether the local maximum p[i] of a run's 2 ms energies (p[0] starts at micro-block k0) is a
+    /// sustained high-band burst rather than a glottal pulse (kPulseMaxHf, kBurstSustain).
+    bool burst(const std::vector<double>& p, int64_t i, int64_t k0, int64_t pre) const
+    {
+        const auto P = static_cast<int64_t>(p.size());
+        const double around = std::max(i - pre >= 0 ? p[static_cast<size_t>(i - pre)] : 0.0,
+                                       i + pre < P ? p[static_cast<size_t>(i + pre)] : 0.0);
+        return pulseHf(k0 + i) >= kPulseMaxHf && around >= kBurstSustain * p[static_cast<size_t>(i)];
+    }
+
     /// Pulse rate (Hz) if frames [a, b] are a pulse train meeting the creak criteria, else 0. Also returns
     /// the fraction of intervals within 25 % of the median (used as confidence).
     double pulseTrainHz(size_t a, size_t b, double& regularity) const
@@ -844,6 +877,7 @@ private:
             return 0.0;
         const double microSec = static_cast<double>(hop_) / kMicroPerHop / sr_;
         const auto nms = static_cast<int64_t>(std::max(1.0, std::round(kPulseNmsSec / microSec)));
+        const auto pre = static_cast<int64_t>(std::max(1.0, std::round(kOnsetSec / microSec)));
         std::vector<double> peaks; // seconds
         const auto P = static_cast<int64_t>(p.size());
         for (int64_t i = 0; i < P; ++i)
@@ -860,7 +894,7 @@ private:
                 const double w = p[static_cast<size_t>(q)];
                 isMax = d < 0 ? v > w : v >= w; // ties go to the earliest block
             }
-            if (isMax)
+            if (isMax && !burst(p, i, k0, pre))
                 peaks.push_back(static_cast<double>(i) * microSec);
         }
         if (static_cast<int>(peaks.size()) < kMinCreakPulses)
@@ -897,6 +931,7 @@ private:
     bool looseFry(size_t a, size_t b, double& score) const
     {
         const auto p = twoMsEnergies(a, b);
+        const int64_t k0 = std::max<int64_t>(0, kMicroPerHop * (jFirst_ + static_cast<int64_t>(a)) - kLo_);
         if (p.size() < 4)
             return false;
         const double med = median(p);
@@ -919,14 +954,16 @@ private:
                 const double w = p[static_cast<size_t>(q)];
                 isMax = d < 0 ? v > w : v >= w; // ties go to the earliest block
             }
-            if (!isMax)
+            if (!isMax || burst(p, i, k0, pre))
                 continue;
             peaks.push_back(static_cast<double>(i) * microSec);
             peakE.push_back(v);
+            if (i < pre || i >= P - pre)
+                continue; // edge pulse: rhythm only (kLooseMinInterior)
             contrast.push_back(med > 0.0 ? v / med : 1e9);
-            onset.push_back(i - pre >= 0 ? p[static_cast<size_t>(i - pre)] / v : 0.0);
+            onset.push_back(p[static_cast<size_t>(i - pre)] / v);
         }
-        if (static_cast<int>(peaks.size()) < kLooseMinPulses)
+        if (static_cast<int>(peaks.size()) < kLooseMinPulses || static_cast<int>(onset.size()) < kLooseMinInterior)
             return false;
         std::vector<double> iv;
         for (size_t i = 1; i < peaks.size(); ++i)
