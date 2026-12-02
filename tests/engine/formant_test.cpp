@@ -444,3 +444,68 @@ TEST_CASE("formant_fast_rap_burst: a 60 ms syllable between noise at +7 st stays
     metric("burst max segment level change dB", lvl);
     CHECK(lvl < 1.0);
 }
+
+TEST_CASE("formant_track_dropouts: unvoiced track frames inside a run do not comb-filter a 400 Hz vowel",
+          "[engine][formant]")
+{
+    const double sec = 0.8;
+    const AudioBuffer in = paddedVowel(400.0, sec);
+    const Analysis a = analyse(in);
+    const AudioBuffer psola = grainShift(in, a, constCents(700.f));
+    const auto correct = [&](const hvda::PitchTrack& tr) {
+        AudioBuffer out = psola;
+        FormantCorrector(kSr).apply(in, out, tr, constCents(700.f), a.segs, PitchMap{});
+        return out;
+    };
+    const AudioBuffer ref = correct(a.track);
+
+    // Zero the track (unvoiced, hz 0) over the first and last 30 ms of every shiftable run and over a
+    // 25 ms stretch mid-run: run-edge onsets and a mid-vowel tracker dropout.
+    hvda::PitchTrack dropped = a.track;
+    const auto ms = [](double m) { return static_cast<int64_t>(std::llround(m * kSr / 1000.0)); };
+    int zeroed = 0;
+    for (const auto& s : a.segs)
+    {
+        if (!shiftable(s.cls))
+            continue;
+        const int64_t midRun = (s.start + s.end) / 2;
+        for (auto& f : dropped.frames)
+        {
+            const int64_t p = f.samplePos;
+            const bool edge = (p >= s.start - ms(5) && p < s.start + ms(30)) || (p >= s.end - ms(30) && p < s.end + ms(5));
+            const bool mid = p >= midRun && p < midRun + ms(25);
+            if (edge || mid)
+            {
+                f.voiced = false;
+                f.hz = 0.0f;
+                ++zeroed;
+            }
+        }
+    }
+    REQUIRE(zeroed > 10);
+    const AudioBuffer out = correct(dropped);
+
+    checkAgainstIdeal(out, sec, 400.0 * std::pow(2.0, 7.0 / 12.0), kFormants, "dropouts f0=400 +7st");
+
+    // Per 10 ms window over every shiftable run: the dropped-track output stays within -20 dB of the
+    // unzeroed run's output (a comb filter up to +/-24 dB would put the difference near 0 dB).
+    double worst = -300.0;
+    for (const auto& s : a.segs)
+    {
+        if (!shiftable(s.cls))
+            continue;
+        for (int64_t w = s.start; w + ms(10) <= s.end; w += ms(5))
+        {
+            double e = 0.0, d = 0.0;
+            for (int64_t i = w; i < w + ms(10); ++i)
+            {
+                const double r = ref.data[0][static_cast<size_t>(i)], o = out.data[0][static_cast<size_t>(i)];
+                e += r * r;
+                d += (o - r) * (o - r);
+            }
+            worst = std::max(worst, db((d + 1e-30) / (e + 1e-30)));
+        }
+    }
+    metric("dropouts worst 10 ms difference vs unzeroed dB", worst);
+    CHECK(worst < -20.0);
+}
