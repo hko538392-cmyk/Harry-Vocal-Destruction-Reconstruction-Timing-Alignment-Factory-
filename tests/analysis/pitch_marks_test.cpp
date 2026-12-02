@@ -458,20 +458,33 @@ TEST_CASE("pitchmarks_glottal_under_noise_floor", "[pitchmarks]")
             CHECK(checked > static_cast<size_t>(0.8 * sec * c.f0));
             CHECK(worst <= 0.1 * period);
         }
-    // No pulse at all: the fallback (constant phase of the fundamental) is kept.
+    // No pulse at all: the fallback (constant phase of the fundamental) is kept, also with a white
+    // floor at -20 and -12 dB re the glide's RMS (noise peaks must not read as glottal pulses).
     for (double sr : kRates)
+        for (double noiseDb : {-200.0, -20.0, -12.0})
     {
-        const auto buf = padded(sig::glide(150.0, 300.0, 1.0, sr));
+        auto g = sig::glide(150.0, 300.0, 1.0, sr);
+        if (noiseDb > -100.0)
+        {
+            const double rms = 0.5 / std::sqrt(2.0);
+            const auto noise = sig::noiseBurst(1.0, sr, rms * std::pow(10.0, noiseDb / 20.0) * std::sqrt(3.0), 11u);
+            for (size_t i = 0; i < g.frames() && i < noise.frames(); ++i)
+                g.data[0][i] += noise.data[0][i];
+        }
+        const auto buf = padded(g);
         const float* x = buf.data[0].data();
         const auto track = hvda::trackPitch(x, buf.frames(), sr);
         const auto segs = hvda::classifySegments(x, buf.frames(), sr, track);
         std::vector<hvda::PitchMarkRunInfo> runs;
         (void)hvda::findPitchMarks(x, buf.frames(), sr, track, segs, &runs);
-        CAPTURE(sr, runs.size());
+        CAPTURE(sr, noiseDb, runs.size());
         REQUIRE(!runs.empty());
         for (const auto& r : runs)
+        {
+            CAPTURE(r.lo, r.hi, r.medianCrest, r.medianClarity);
             if (r.hasVoiced)
                 CHECK(!r.glottal);
+        }
     }
 }
 

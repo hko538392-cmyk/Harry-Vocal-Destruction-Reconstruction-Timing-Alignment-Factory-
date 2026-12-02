@@ -486,7 +486,7 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
     // Crossfade zone lengths: zone k lies inside the rigid region at boundary k (between regions k-1
     // and k), so shiftable audio is never blended with an unshifted copy of itself. A rigid region
     // shorter than its zones shares its length between them.
-    const auto F = std::max<int64_t>(1, std::llround(kCrossfadeSec * sr_));
+    const auto F = std::max<int64_t>(1, std::llround((debug_.crossfadeSec >= 0.0 ? debug_.crossfadeSec : kCrossfadeSec) * sr_));
     std::vector<int64_t> zone(regions.size() + 1, 0);
     for (size_t k = 1; k < regions.size(); ++k)
     {
@@ -609,8 +609,15 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
         const auto halfR = [&](size_t i) { return i + 1 < G.size() ? G[i + 1] - G[i] : G[i] - G[i - 1]; };
         // Grain window half-lengths: kGrainHalfScale x the intervals to the neighbouring marks (a debug
         // windowScale overrides the scale). Window-sum normalisation keeps ratio 1 an identity.
-        const auto winL = [&](size_t i) { return ws * halfL(i); };
-        const auto winR = [&](size_t i) { return ws * halfR(i); };
+        const double capLo = static_cast<double>(r.a), capHi = static_cast<double>(r.b);
+        const auto winL = [&](size_t i) {
+            const double w = ws * halfL(i);
+            return debug_.edgeGrainCap ? std::min(w, std::max(0.5 * halfL(i), G[i] - capLo)) : w;
+        };
+        const auto winR = [&](size_t i) {
+            const double w = ws * halfR(i);
+            return debug_.edgeGrainCap ? std::min(w, std::max(0.5 * halfR(i), capHi - G[i])) : w;
+        };
 
         // --- synthesis marks, walked out from the anchor over the whole region (never from the
         // requested range). Step = the selected mark's own period / ratio: at ratio 1 this walks the
@@ -683,7 +690,7 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
             pout[k] = std::max(1.0, 0.5 * (tn - tp));
             maxSp = std::max(maxSp, pout[k]);
         }
-        const double H = kLevelKernelHalfSec * sr_;
+        const double H = (debug_.levelKernelHalfSec > 0.0 ? debug_.levelKernelHalfSec : kLevelKernelHalfSec) * sr_;
         // Smoothed gains are needed for marks within maxSp of [lo, hi) (interpolation neighbours), raw
         // gains for marks within H of those, voice-band output over each raw mark's window.
         const double needLo = static_cast<double>(lo) - maxSp, needHi = static_cast<double>(hi) + maxSp;

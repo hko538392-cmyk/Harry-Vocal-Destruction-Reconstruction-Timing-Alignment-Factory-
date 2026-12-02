@@ -56,6 +56,35 @@ constexpr double kNacfChunksPerPeriod = 2.0;
 /// jitter-tolerant NACF (a strongly jittered stretch can lift the tracker's CMND over its threshold for
 /// a few frames; its 50 ms window means a real consonant gap is longer or aperiodic).
 constexpr double kJitterGapSec = 0.030;
+/// Periodic-voice recovery (recoverPeriodic): a rejected tracker candidate (or its octave) within this
+/// fraction of the running f0 is tried as well (scoops move ~3 % per 5 ms frame on fast rap)...
+constexpr double kRecoverCandFrac = 0.12;
+/// ...and frames quieter than Breath stay within this fraction of the run edge's f0 (mains hum at
+/// 100 / 120 Hz is >= 9 % away from a 110 Hz voice).
+constexpr double kRecoverQuietFrac = 0.06;
+/// ...and the frame's pooled (energy-weighted) aligned NACF must reach this too: one chunk of a
+/// vowel's ring-down inside a loud "h" can carry the lowest-chunk test, never the pooled one.
+constexpr double kRecoverPooled = 0.7;
+/// Rough-voice path: pooled aligned NACF at least this, with the tracker's rejected candidate within
+/// kNacfJitterFrac of the running f0, no high-band noise (kMergeMaxHf) and Breath level or louder.
+constexpr double kRecoverRoughPooled = 0.6;
+constexpr double kRecoverRoughCandConf = 0.6;
+/// Voice-like frames failing both tests may be bridged when a passing frame follows within this.
+constexpr double kRecoverBridgeSec = 0.010;
+/// Short gaps left inside a phrase after recovery (articulation transitions where the waveform
+/// changes shape within a period or two, voiced stop closures) are merged into the voice when they
+/// are no longer than this (a real fricative or burst + closure between syllables lasts longer or
+/// carries high-band noise)...
+constexpr double kMergeGapSec = 0.060;
+/// ...every frame's high-band fraction stays below this (vowels and nasals < 0.1; sibilants, breath
+/// noise and bursts > 0.3)...
+constexpr double kMergeMaxHf = 0.20;
+/// ...and every frame is either still roughly periodic at the neighbours' f0 (pooled aligned NACF,
+/// white noise reads ~0.2) or silence-like (this far below the quieter neighbour)...
+constexpr double kMergeNacf = 0.35;
+constexpr double kMergeQuietDb = 15.0;
+/// ...and no frame is louder than the louder neighbour by more than this (a burst).
+constexpr double kMergeBurstDb = 3.0;
 /// Lowpass settling pre-roll before each NACF window (a 3 kHz 2-pole settles in well under 1 ms).
 constexpr double kNacfPrerollSec = 0.003;
 /// NACF window: at least 15 ms (a few periods at normal f0), at least 2.5 periods at low f0.
@@ -366,10 +395,12 @@ private:
     /// Short-window normalised autocorrelation at period sr/hz around frame f's centre, on the signal
     /// lowpassed at kNacfLowpassHz (frication noise of a voiced fricative is high-band; the glottal
     /// periodicity lives below it). jitterTolerant: aligned chunk by chunk (see kNacfJitterFrac).
-    double nacf(size_t f, double hz, bool jitterTolerant, double* minChunk = nullptr)
+    double nacf(size_t f, double hz, bool jitterTolerant, double* minChunk = nullptr, double* bestPeriod = nullptr)
     {
         if (minChunk)
             *minChunk = 0.0;
+        if (bestPeriod)
+            *bestPeriod = 0.0;
         if (!(hz > 0.0))
             return 0.0;
         const double period = sr_ / hz;
@@ -429,7 +460,7 @@ private:
         const int64_t usable = len - lo;
         const int64_t chunks = !jitterTolerant ? 1 : std::max<int64_t>(1, std::lround(kNacfChunksPerPeriod * (static_cast<double>(len) / period - 1.0)));
         Sums pooled;
-        double lowest = 1.0;
+        double lowest = 1.0, lagSum = 0.0, lagW = 0.0;
         for (int64_t k = 0; k < chunks; ++k)
         {
             const int64_t i0 = usable * k / chunks, i1 = usable * (k + 1) / chunks;
@@ -451,15 +482,22 @@ private:
                     continue;
                 const Sums q = sums(lag, i0, i1);
                 if (q.r() > best.r())
+                {
                     best = q;
+                    bestLag = lag;
+                }
             }
             pooled.xy += best.xy;
             pooled.xx += best.xx;
             pooled.yy += best.yy;
+            lagSum += best.xx * static_cast<double>(bestLag);
+            lagW += best.xx;
             lowest = std::min(lowest, best.r());
         }
         if (minChunk)
             *minChunk = std::max(0.0, lowest);
+        if (bestPeriod)
+            *bestPeriod = lagW > 0.0 ? lagSum / lagW : period;
         return std::max(0.0, pooled.r());
     }
 
@@ -573,9 +611,202 @@ private:
             extend(a, -1);
             extend(b, +1);
         }
+        recoverPeriodic();
+        mergeVoicedGaps();
         for (size_t f = 0; f < F; ++f)
             if (lab_[f] == kVoi && hz_[f] < kCreakMaxHz)
                 lab_[f] = kCreak; // tracked sub-60 Hz phonation is fry
+    }
+
+    /// Periodic voice the tracker rejected (fast scoops and glides, octave-ambiguous frames, quieter
+    /// voiced consonants such as nasals between syllables: on fast rap the tracker leaves 2-4 s per
+    /// 30 s of such voice unvoiced, which then stayed at the original pitch between shifted syllables).
+    /// From each voiced run edge, step outward through active aperiodic frames while every chunk of
+    /// the frame is periodic once aligned (the strict gap-fill test: lowest chunk >= kNacfVoiced) at
+    /// the running f0, which follows the measured period frame by frame; the frame's own rejected
+    /// tracker candidate (or its octave) is tried too when it lies within kRecoverCandFrac (and the
+    /// pooled NACF must reach kRecoverPooled). Rough or dark voice passes instead with a pooled NACF of
+    /// kRecoverRoughPooled when it is Breath level or louder, has no high-band noise and the tracker's
+    /// confident rejected candidate continues the f0; up to kRecoverBridgeSec of voice-like frames
+    /// failing both may be bridged to a passing frame. Frames quieter than Breath must stay within
+    /// kRecoverQuietFrac of the run edge's f0 (a mains hum under a breath is periodic but not the
+    /// voice). Noise, sibilants, bursts and breaths fail these tests, so they stay unshifted (#1); the
+    /// guards are segments_fast_delivery_guards, segments_guards_low_voice and the "h" regression gate.
+    void recoverPeriodic()
+    {
+        const size_t F = lab_.size();
+        std::vector<std::pair<size_t, size_t>> runs;
+        for (size_t f = 0; f < F;)
+        {
+            if (lab_[f] != kVoi)
+            {
+                ++f;
+                continue;
+            }
+            size_t g = f;
+            while (g < F && lab_[g] == kVoi)
+                ++g;
+            runs.emplace_back(f, g - 1);
+            f = g;
+        }
+        // One frame's test at running f0 `hz`: on success returns true with the frame's measured f0.
+        auto passes = [&](size_t f, double hz, double edgeHz, double& newHz, double& conf) {
+            const bool quiet = frameDb_[f] < kBreathMaxDb;
+            double cands[4] = {hz, 0.0, 0.0, 0.0};
+            int nc = 1;
+            bool candAgrees = false;
+            if (const PitchFrame* p = trackFrame(f); p && p->hz > 0.0f)
+                for (double m : {1.0, 0.5, 2.0})
+                {
+                    const double c = static_cast<double>(p->hz) * m;
+                    const double d = std::fabs(c / hz - 1.0);
+                    if (!quiet && d <= kRecoverCandFrac && d > kNacfJitterFrac)
+                        cands[nc++] = c;
+                    candAgrees = candAgrees || (p->confidence >= kRecoverRoughCandConf && d <= kNacfJitterFrac);
+                }
+            for (int k = 0; k < nc; ++k)
+            {
+                double lowest = 0.0, period = 0.0;
+                const double r = nacf(f, cands[k], true, &lowest, &period);
+                const bool strict = lowest >= kNacfVoiced && r >= kRecoverPooled;
+                // Rough or dark voice (low f0, codec-limited): no single chunk is clean, but the frame
+                // is pooled-periodic, has no high-band noise, is as loud as voice and the tracker's own
+                // rejected candidate continues the run's f0.
+                const bool rough = !quiet && r >= kRecoverRoughPooled && candAgrees && hfFraction(f) < kMergeMaxHf;
+                if (!(strict || rough) || !(period > 0.0))
+                    continue;
+                if (quiet && std::fabs(sr_ / period / edgeHz - 1.0) > kRecoverQuietFrac)
+                    continue;
+                newHz = sr_ / period;
+                conf = r;
+                return true;
+            }
+            return false;
+        };
+        // A frame that fails but is still voice-like (no high-band noise, pooled NACF >= kMergeNacf at
+        // the running f0) may be bridged when a passing frame follows within kRecoverBridgeSec.
+        const auto bridge = static_cast<int64_t>(std::lround(kRecoverBridgeSec * sr_ / static_cast<double>(hop_)));
+        auto walk = [&](size_t from, int dir) {
+            const double edgeHz = hz_[from];
+            double hz = edgeHz;
+            const auto usable = [&](int64_t fi) {
+                return fi >= 0 && fi < static_cast<int64_t>(F) && active_[static_cast<size_t>(fi)] && lab_[static_cast<size_t>(fi)] == kAper;
+            };
+            for (int64_t fi = static_cast<int64_t>(from) + dir; usable(fi);)
+            {
+                double newHz = 0.0, conf = 0.0;
+                if (passes(static_cast<size_t>(fi), hz, edgeHz, newHz, conf))
+                {
+                    lab_[static_cast<size_t>(fi)] = kVoi;
+                    hz_[static_cast<size_t>(fi)] = newHz;
+                    conf_[static_cast<size_t>(fi)] = conf;
+                    hz = newHz;
+                    fi += dir;
+                    continue;
+                }
+                int64_t land = -1;
+                for (int64_t k = 1; k <= bridge && land < 0; ++k)
+                {
+                    const int64_t gi = fi + dir * (k - 1);
+                    const auto g = static_cast<size_t>(gi);
+                    if (!usable(gi) || frameDb_[g] < kBreathMaxDb || hfFraction(g) >= kMergeMaxHf || nacf(g, hz, true) < kMergeNacf)
+                        break;
+                    if (usable(fi + dir * k) && passes(static_cast<size_t>(fi + dir * k), hz, edgeHz, newHz, conf))
+                        land = fi + dir * k;
+                }
+                if (land < 0)
+                    break;
+                for (int64_t gi = fi; gi != land; gi += dir)
+                {
+                    lab_[static_cast<size_t>(gi)] = kVoi;
+                    hz_[static_cast<size_t>(gi)] = hz;
+                    conf_[static_cast<size_t>(gi)] = 0.5;
+                }
+                lab_[static_cast<size_t>(land)] = kVoi;
+                hz_[static_cast<size_t>(land)] = newHz;
+                conf_[static_cast<size_t>(land)] = conf;
+                hz = newHz;
+                fi = land + dir;
+            }
+        };
+        for (auto [a, b] : runs)
+        {
+            if (hz_[a] >= kCreakMaxHz)
+                walk(a, -1);
+            if (hz_[b] >= kCreakMaxHz)
+                walk(b, +1);
+        }
+    }
+
+    /// High-band (> kHfCutHz) energy fraction of frame f's 10 ms energy window.
+    double hfFraction(size_t f) const
+    {
+        const int64_t a = std::max<int64_t>(0, frameMicroLo(f));
+        const int64_t b = std::min<int64_t>(microCount(), frameMicroLo(f) + kEnergyMicroBefore + kEnergyMicroAfter);
+        double e = 0.0, h = 0.0;
+        for (int64_t k = a; k < b; ++k)
+        {
+            e += microE_[static_cast<size_t>(k)];
+            h += microH_[static_cast<size_t>(k)];
+        }
+        return e > 1e-20 ? h / e : 0.0;
+    }
+
+    /// Short rigid gaps inside a phrase (see kMergeGapSec): an aperiodic or silent stretch of at most
+    /// kMergeGapSec between two voiced runs becomes Voiced when it holds no frication (high-band
+    /// fraction), no burst (level jump) and every frame is either roughly periodic at the neighbours'
+    /// f0 or silence-like. Each such gap was two shifted<->unshifted joins tens of ms apart: an audible
+    /// pitch flip and a stutter on fast delivery. Consonants with noise stay unshifted (#1).
+    void mergeVoicedGaps()
+    {
+        const size_t F = lab_.size();
+        const auto maxGap = static_cast<size_t>(std::lround(kMergeGapSec * sr_ / static_cast<double>(hop_)));
+        const auto nbFrames = static_cast<size_t>(std::max(1L, std::lround(kNeighbourSec * sr_ / static_cast<double>(hop_))));
+        for (size_t f = 1; f < F;)
+        {
+            if (lab_[f - 1] != kVoi || (lab_[f] != kAper && lab_[f] != kSil))
+            {
+                ++f;
+                continue;
+            }
+            size_t g = f;
+            while (g < F && (lab_[g] == kAper || lab_[g] == kSil))
+                ++g;
+            if (g >= F || lab_[g] != kVoi || g - f > maxGap)
+            {
+                f = g;
+                continue;
+            }
+            double left = -200.0, right = -200.0;
+            for (size_t k = 1; k <= nbFrames && k <= f; ++k)
+                left = std::max(left, frameDb_[f - k]);
+            for (size_t k = 0; k < nbFrames && g + k < F; ++k)
+                right = std::max(right, frameDb_[g + k]);
+            const double hzA = hz_[f - 1], hzB = hz_[g];
+            bool ok = hzA >= kCreakMaxHz && hzB >= kCreakMaxHz;
+            for (size_t i = f; i < g && ok; ++i)
+            {
+                if (frameDb_[i] > std::max(left, right) + kMergeBurstDb || hfFraction(i) >= kMergeMaxHf)
+                {
+                    ok = false;
+                    break;
+                }
+                if (frameDb_[i] <= std::min(left, right) - kMergeQuietDb)
+                    continue;
+                const double u = (static_cast<double>(i - f) + 1.0) / (static_cast<double>(g - f) + 1.0);
+                const double hz = hzA * std::pow(hzB / hzA, u);
+                ok = nacf(i, hz, true) >= kMergeNacf;
+            }
+            if (ok)
+                for (size_t i = f; i < g; ++i)
+                {
+                    const double u = (static_cast<double>(i - f) + 1.0) / (static_cast<double>(g - f) + 1.0);
+                    lab_[i] = kVoi;
+                    hz_[i] = hzA * std::pow(hzB / hzA, u);
+                    conf_[i] = 0.5;
+                }
+            f = g;
+        }
     }
 
     // ---- 3. aperiodic runs -----------------------------------------------------------------------------

@@ -41,6 +41,9 @@ struct GrainEngineDebugOptions
 {
     bool disableLevelMatch = false; ///< apply gain 1 instead of the level-match gain
     double windowScale = 0.0;       ///< 0: production grains (2.5 periods); else half-length scale (1 = two-period, 1.5 = three-period grains)
+    double levelKernelHalfSec = 0.0; ///< 0: production level-match smoothing half-width; else this (seconds)
+    double crossfadeSec = -1.0;      ///< < 0: production join crossfade; else this zone length (seconds, >= 1 sample)
+    bool edgeGrainCap = false;       ///< grain source reads limited to the region (floor half an interval)
     GrainEngineDebugStats* stats = nullptr;
 };
 
