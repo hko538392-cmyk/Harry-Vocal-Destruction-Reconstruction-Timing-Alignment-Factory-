@@ -181,6 +181,82 @@ TEST_CASE("humanize: a transition follows the singer's glide shape, not a 10 ms 
     CHECK(maxSlopeH < 2.5);
 }
 
+namespace
+{
+/// How much of the vibrato the shift adds over [t0, t1] (1 ms steps): the regression slope of the
+/// shift's steps on the vibrato's steps, means removed (a linear ramp only moves the mean). The output
+/// vibrato gain is 1 + slope.
+double addedVibratoSlope(const PitchMap& m, const std::function<double(double)>& vib, double t0, double t1)
+{
+    std::vector<double> ds, dv;
+    for (double t = t0; t + 0.001 <= t1; t += 0.001)
+    {
+        ds.push_back(at(m, t + 0.001) - at(m, t));
+        dv.push_back(vib(t + 0.001) - vib(t));
+    }
+    double ms = 0, mv = 0;
+    for (size_t k = 0; k < ds.size(); ++k) { ms += ds[k]; mv += dv[k]; }
+    ms /= static_cast<double>(ds.size());
+    mv /= static_cast<double>(ds.size());
+    double cov = 0, var = 0;
+    for (size_t k = 0; k < ds.size(); ++k) { cov += (ds[k] - ms) * (dv[k] - mv); var += (dv[k] - mv) * (dv[k] - mv); }
+    return cov / var;
+}
+
+/// Back-and-forth motion of the shift over [t0, t1]: total variation minus the net change.
+double excessVariation(const PitchMap& m, double t0, double t1)
+{
+    double tv = 0;
+    for (double t = t0; t + 0.001 <= t1; t += 0.001)
+        tv += std::fabs(at(m, t + 0.001) - at(m, t));
+    return tv - std::fabs(at(m, t1) - at(m, t0));
+}
+} // namespace
+
+TEST_CASE("humanize: deep vibrato on a small interval is neither inverted nor amplified (fails before fix round 1)", "[engine][humanize]")
+{
+    // +/-45 c, 5.5 Hz vibrato throughout; a 140 ms glide between touching notes. Two cases with opposite-sign
+    // shifts: 80 c interval with shifts +40 -> -40 (the affine follow shrank or inverted the vibrato)
+    // and 120 c interval with shifts -40 -> +40 (amplified). Output vibrato gain in the
+    // transition stays within [0.6, 1.4] (sign kept); pre-fix code gives 0.17 and 1.52.
+    for (const auto& ab : {std::pair<double, double>{-1040.0, -960.0}, std::pair<double, double>{-1060.0, -940.0}})
+    {
+        const double cA = ab.first, cB = ab.second;
+        const double g0 = 0.43, g1 = 0.57; // 140 ms glide
+        const auto vib = [](double t) { return 45.0 * std::sin(2 * M_PI * 5.5 * t + 0.7); };
+        const auto c = [=](double t) {
+            if (t < g0) return cA + vib(t);
+            if (t >= g1) return cB + vib(t);
+            const double x = (t - g0) / (g1 - g0);
+            return cA + (cB - cA) * (0.5 - 0.5 * std::cos(M_PI * x)) + vib(t);
+        };
+        const auto track = trackOf(1.0, c);
+        const std::vector<CrudeNote> notes = {note(0.10, 0.50, cA), note(0.50, 0.90, cB)};
+        const PitchMap m = hvda::humanizedCorrection(notes, track, kSr);
+        // Region where the shift changes (always inside +/- 80 ms of the boundary).
+        double r0 = 1.0, r1 = 0.0;
+        const double sA = at(m, 0.2), sB = at(m, 0.8);
+        for (double t = 0.40; t < 0.60; t += 0.001)
+            if (std::fabs(at(m, t) - sA) > 1e-3 && std::fabs(at(m, t) - sB) > 1e-3)
+            {
+                r0 = std::min(r0, t);
+                r1 = std::max(r1, t);
+            }
+        INFO("cA " << cA << " cB " << cB << " region " << r0 << ".." << r1);
+        REQUIRE(r1 > r0);
+        const double g = 1.0 + addedVibratoSlope(m, vib, r0, r1);
+        double vibTv = 0;
+        for (double t = r0; t + 0.001 <= r1; t += 0.001)
+            vibTv += std::fabs(vib(t + 0.001) - vib(t));
+        const double wob = excessVariation(m, 0.42, 0.58);
+        INFO("vibrato gain " << g << ", shift back-and-forth " << wob << " c, vibrato travel in region " << vibTv << " c");
+        CHECK(g >= 0.6); // cap: 1 +/- maxContourGain (0.4)
+        CHECK(g <= 1.4);
+        // The shift's own back-and-forth is at most half the vibrato's travel in the region.
+        CHECK(wob <= 0.5 * vibTv + 0.5);
+    }
+}
+
 TEST_CASE("humanize: notes too close for a glide get a 50 ms ramp; gaps need none", "[engine][humanize]")
 {
     // Two touching notes 20 c apart (no glide to follow) then a separate note after a gap.
