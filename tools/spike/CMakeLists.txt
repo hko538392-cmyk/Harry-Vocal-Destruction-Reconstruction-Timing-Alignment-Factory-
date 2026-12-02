@@ -38,3 +38,10 @@ target_link_libraries(hvda_fastpass PRIVATE hvda_dsp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_fastpass PRIVATE -Wall -Wextra)
 endif()
+
+# Humanize diagnostics (task 6.9): micro-pitch, shimmer, aperiodicity, flux, correct-mode transitions.
+add_executable(hvda_humanize humanize_diag.cpp)
+target_link_libraries(hvda_humanize PRIVATE hvda_dsp hvda_signalsmith)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(hvda_humanize PRIVATE -Wall -Wextra)
+endif()
