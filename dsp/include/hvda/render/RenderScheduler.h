@@ -2,6 +2,7 @@
 
 #include <hvda/render/RenderCache.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -39,13 +40,22 @@ public:
 
     void invalidate(RenderRegion region);
     void setPriorityWindow(int64_t start, int64_t end);
-    /// Blocks until no current render overlaps [s, e) (true) or the timeout expires (false).
+    /// Blocks until no current render overlaps [s, e), then returns true unless a render that overlaps it
+    /// FAILED (RenderFn threw, or its output was rejected / could not be published): that returns false
+    /// at once. A failed span stays marked until a later invalidate or cancelAll covers it; the cache
+    /// keeps its last good audio. Also false when the timeout expires first.
     bool waitFor(int64_t s, int64_t e, std::chrono::milliseconds timeout);
     /// Drops every queued job and discards the results of running ones; the cache keeps its last good
     /// audio and nothing is pending afterwards. Does not wait for running renders.
     void cancelAll();
+    /// Number of render jobs that failed so far (no exception ever escapes a worker thread).
+    uint64_t failedJobs() const noexcept { return failed_.load(); }
 
 private:
+    struct Span
+    {
+        int64_t a, b;
+    };
     struct Job
     {
         RenderRegion region;
@@ -59,7 +69,9 @@ private:
     std::shared_ptr<Job> pickLocked();
     bool hasQueuedLocked() const;
     std::shared_ptr<Job> makeJobLocked(const RenderRegion& r);
-    void dropStaleLocked(const std::shared_ptr<Job>& j);
+    void dropStaleLocked(const std::shared_ptr<Job>& j) noexcept;
+    void clearFailedLocked(int64_t a, int64_t b);
+    bool failedOverlapsLocked(int64_t a, int64_t b) const;
 
     RenderCache& cache_;
     RenderFn fn_;
@@ -68,6 +80,8 @@ private:
     std::vector<std::shared_ptr<Job>> jobs_; ///< queued + running (running may be stale)
     int64_t winStart_ = 0, winEnd_ = 0;
     uint64_t seq_ = 0;
+    std::vector<Span> failedSpans_;
+    std::atomic<uint64_t> failed_{0};
     bool stop_ = false;
     std::vector<std::thread> threads_;
 };
