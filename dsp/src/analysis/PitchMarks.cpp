@@ -26,8 +26,9 @@ constexpr double kMaxStep = 1.6;          ///< (no skipping; longer steps are ga
 constexpr double kStepCost = 20.0;        ///< cost per (relative interval deviation)^2
 constexpr double kGapCost = 1.0;          ///< cost per period left unmarked (edges and gaps)
 constexpr double kCandidateFloor = 0.2;   ///< peaks below this fraction of the local maximum are ignored
-constexpr double kMinCrest = 1.6;         ///< "pulsed" residual: median envelope crest factor at the marks
-constexpr double kPulseClarity = 0.8;     ///< ... and median crest relative to an ideal pulse's
+constexpr double kMinCrest = 1.6;         ///< "pulsed" residual: median envelope crest factor at the marks ...
+constexpr double kPulseClarity = 0.8;     ///< ... or median crest relative to an ideal pulse's (short periods)
+constexpr double kSalienceLowpassHz = 3000.0; ///< glottal salience: residual band where the pulse is coherent
 constexpr double kLowpassFactor = 1.25;   ///< fallback lowpass cutoff / highest f0 in the segment
 constexpr double kHighpassFactor = 0.5;   ///< fallback highpass cutoff / lowest f0 in the segment
 constexpr double kFallbackFloor = 0.3;    ///< fallback peaks must reach this fraction of ...
@@ -429,7 +430,11 @@ struct PulseEvidence
         }
     }
 
-    /// Medians over all marks reach kMinCrest and kPulseClarity.
+    /// Median crest reaches kMinCrest, or (periods so short that even an ideal pulse's crest stays below
+    /// that) median clarity reaches kPulseClarity: crest >= min(kMinCrest, kPulseClarity x ideal crest).
+    /// Requiring both made the bar kPulseClarity x sqrt(T / width) at long periods: crest 2.6-3.3 for
+    /// 100-150 Hz voices at 48 kHz, i.e. ~80 % of a noise-free impulse's, which no recorded residual
+    /// reaches (any floor between the pulses caps it), so low voices fell back with clear pulses.
     bool pulsed()
     {
         if (crest.empty())
@@ -440,7 +445,7 @@ struct PulseEvidence
         };
         medCrest = median(crest);
         medClarity = median(clarity);
-        return medCrest >= kMinCrest && medClarity >= kPulseClarity;
+        return medCrest >= kMinCrest || medClarity >= kPulseClarity;
     }
     double medCrest = 0.0, medClarity = 0.0;
 };
@@ -561,7 +566,16 @@ PitchMarks findPitchMarks(const float* mono, size_t n, double sr, const PitchTra
                 m3 += v * v * v;
             }
             const double sign = m3 < 0.0 ? -1.0 : 1.0;
-            const std::vector<double> env = envelope(sp.residual, sr);
+            // Glottal salience: the residual below kSalienceLowpassHz (zero-phase, so pulse positions do
+            // not move; linear, so polarity-free after the envelope). Above ~3 kHz a recorded voice's
+            // residual is aspiration, room and codec noise (and at 44.1-96 kHz that band is most of the
+            // whitened spectrum), which fills the gaps between the glottal pulses and lets noise peaks
+            // win the per-period maximum.
+            std::vector<double> band = sp.residual;
+            const double fc = std::min(kSalienceLowpassHz, 0.45 * sr);
+            zeroPhaseBiquad(band, sr, fc, false);
+            zeroPhaseBiquad(band, sr, fc, false);
+            const std::vector<double> env = envelope(band, sr);
 
             // Glottal (residual) marks for every segment of the run first.
             struct Part

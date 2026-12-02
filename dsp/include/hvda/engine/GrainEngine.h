@@ -40,7 +40,7 @@ struct GrainEngineDebugStats
 struct GrainEngineDebugOptions
 {
     bool disableLevelMatch = false; ///< apply gain 1 instead of the level-match gain
-    double windowScale = 1.0;       ///< grain half-lengths x this (1.5 = three-period grains)
+    double windowScale = 0.0;       ///< 0: production grains (2.5 periods); else half-length scale (1 = two-period, 1.5 = three-period grains)
     GrainEngineDebugStats* stats = nullptr;
 };
 
@@ -69,8 +69,9 @@ struct GrainEngineDebugOptions
 /// first real mark (so onsets keep their timing) over the whole region, never from the requested range:
 /// step = P / 2^(cents(u)/1200), u = source time of the mark, P = the selected analysis mark's interval
 /// to the next mark (at ratio 1 this reproduces the analysis marks exactly). Each synthesis mark takes the
-/// nearest analysis mark's grain: two periods (asymmetric Hann, half-lengths = the intervals to the
-/// neighbouring marks), read at the exact fractional offset (16-tap Kaiser-sinc) from the source minus
+/// nearest analysis mark's grain: 2.5 periods (asymmetric Hann, half-lengths = 1.25 x the intervals to
+/// the neighbouring marks, so each output point blends up to three grains and a repeated or dropped
+/// period is never copied whole), read at the exact fractional offset (16-tap Kaiser-sinc) from the source minus
 /// its local mean (zero-phase < 35 Hz component: DC / rumble; this is the "per-grain mean removal"),
 /// overlap-added and divided by the window sum (floored at 0.5, so octave-down gaps taper instead of
 /// being amplified). Window-sum normalisation averages grains of different waveform phase, so its level

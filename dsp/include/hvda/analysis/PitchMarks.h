@@ -26,12 +26,14 @@ struct PitchMarks
 /// exactly the same marks.
 ///
 /// - Salience: the energy envelope (+/- 0.3 ms) of the LPC residual (pre-emphasised input, 25 ms
-///   autocorrelation LPC every 5 ms, crossfaded), which peaks at each glottal excitation whatever its
-///   sign.
+///   autocorrelation LPC every 5 ms, crossfaded), low-passed at 3 kHz (zero-phase, twice), which peaks at
+///   each glottal excitation whatever its sign. The band above 3 kHz is left out: in recorded voice it
+///   carries aspiration/room/codec noise rather than the glottal pulse and fills the gaps between pulses.
 /// - Voiced: Viterbi over envelope peaks constrained to the tracker's local period (intervals of
 ///   0.5-1.6 periods, quadratic deviation cost, a cost per unmarked period), so glides neither skip nor
-///   double. When the residual has no clear per-period pulse (median crest factor at the marks too
-///   low, absolutely and relative to an ideal pulse's, e.g. a pure sinusoid or very breathy voice),
+///   double. When the residual has no clear per-period pulse (median crest factor at the marks below
+///   1.6, and below 0.8 of an ideal pulse's for periods too short to reach 1.6, e.g. a pure sinusoid or
+///   a residual with no consistent per-period peak),
 ///   the same Viterbi runs on the peaks of a zero-phase band-passed copy (0.5 x lowest to 1.25 x
 ///   highest f0), its sign fixed once per run (third moment of the residual): one mark per cycle at a
 ///   constant phase of the fundamental, never flipping between peak and trough. The mode is chosen
