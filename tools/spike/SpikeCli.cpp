@@ -1,5 +1,5 @@
 // hvda_spike: M0 gate CLI. Offline tool; allocation and I/O are fine here. No DSP lives in this file
-// beyond glue (excerpting, mono mix, the per-note correction map, loudness-matched blind pairs).
+// beyond glue (excerpting, mono mix, loudness-matched blind pairs); correct mode uses hvda::humanizedCorrection.
 #include "SpikeCli.h"
 
 #include "SpikeMetrics.h"
@@ -11,6 +11,7 @@
 #include <hvda/analysis/Segments.h>
 #include <hvda/engine/Formant.h>
 #include <hvda/engine/GrainEngine.h>
+#include <hvda/engine/Humanize.h>
 #include <hvda/engine/Maps.h>
 #include <hvda/io/Wav.h>
 
@@ -247,30 +248,22 @@ AudioBuffer signalsmithRender(const AudioBuffer& in, const PitchMap& pm)
     return out;
 }
 
-// ---- correct mode -----------------------------------------------------------------------------
-/// Per note: shift = strength x (nearest semitone - centre), held across the note with ~10 ms ramps
-/// where it meets the neighbouring note; drift and vibrato inside a note are kept (one value per note).
-PitchMap correctionMap(const std::vector<CrudeNote>& notes, double sr, double strength, std::vector<float>* shifts)
+// ---- correct mode ----------------------------------------------------------------------------
+/// The library's humanized correction (hvda/engine/Humanize.h): per-note shift strength x w(length) x
+/// (nearest semitone - centre), held inside the note, changing across the source's own transition glide.
+PitchMap correctionMap(const std::vector<CrudeNote>& notes, const PitchTrack& track, double sr, double strength,
+                       std::vector<float>* shifts)
 {
-    PitchMap pm;
-    const int64_t halfRamp = static_cast<int64_t>(std::lround(0.005 * sr));
-    auto push = [&](int64_t pos, float c) {
-        if (!pm.cents.empty() && pos <= pm.cents.back().first) pos = pm.cents.back().first + 1;
-        pm.cents.emplace_back(pos, c);
-    };
-    for (size_t i = 0; i < notes.size(); ++i)
-    {
-        const auto& n = notes[i];
-        const double c = n.centreCents;
-        const float s = static_cast<float>(strength * (std::round(c / 100.0) * 100.0 - c));
-        if (shifts) shifts->push_back(s);
-        const bool adjPrev = i > 0 && notes[i - 1].range.end >= n.range.start;
-        const bool adjNext = i + 1 < notes.size() && notes[i + 1].range.start <= n.range.end;
-        const int64_t mid = (n.range.start + n.range.end) / 2;
-        push(std::min(n.range.start + (adjPrev ? halfRamp : 0), mid), s);
-        push(std::max(n.range.end - (adjNext ? halfRamp : 0), mid), s);
-    }
-    return pm;
+    HumanizeParams p;
+    p.strength = strength;
+    if (shifts)
+        for (const auto& n : notes)
+        {
+            const double c = n.centreCents;
+            const double d = static_cast<double>(n.range.end - n.range.start) / sr;
+            shifts->push_back(static_cast<float>(strength * humanizeNoteWeight(d, p) * (std::round(c / 100.0) * 100.0 - c)));
+        }
+    return humanizedCorrection(notes, track, sr, p);
 }
 
 // ---- blind pairs ------------------------------------------------------------------------------
@@ -349,7 +342,7 @@ int cmdPitch(Args& a, std::ostream& out)
     else
     {
         notes = crudeNotes(an.track, an.segs);
-        pm = correctionMap(notes, in.sampleRate, strength, &shifts);
+        pm = correctionMap(notes, an.track, in.sampleRate, strength, &shifts);
     }
 
     GrainEngine engine(in.sampleRate);

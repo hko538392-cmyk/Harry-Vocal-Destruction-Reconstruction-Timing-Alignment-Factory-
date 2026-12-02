@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -98,6 +99,43 @@ TEST_CASE("spike_cli_outputs: correct mode moves a flat note toward the semitone
     const auto at = m.find("\"sibilant_lsd_db\": ");
     REQUIRE(at != std::string::npos);
     CHECK(std::stod(m.substr(at + 19)) < 1.0);
+}
+
+namespace
+{
+/// notes.csv rows: start_s, end_s, centre_cents_re_a4, shift_cents.
+std::vector<std::array<double, 4>> readNotes(const fs::path& p)
+{
+    std::vector<std::array<double, 4>> r;
+    std::istringstream in(slurp(p));
+    std::string line;
+    std::getline(in, line); // header
+    while (std::getline(in, line))
+    {
+        std::array<double, 4> v{};
+        if (std::sscanf(line.c_str(), "%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]) == 4) r.push_back(v);
+    }
+    return r;
+}
+} // namespace
+
+TEST_CASE("spike_cli_outputs: correct mode pulls a short note less than a long one (humanized)", "[spike]")
+{
+    // A 0.5 s note 23 c flat of its semitone, then (after silence) a 0.1 s note 23 c sharp: the long
+    // note is corrected fully, the short one by the short-note curve (about half at 100 ms). Before task
+    // 6.9 every note got its full correction.
+    TempDir t("correct_short");
+    hvda::writeWav(t.str("in.wav"), sig::concat({sig::silence(0.2, kSr), sig::vowel(223.0, kVowel, 0.5, kSr), sig::silence(0.3, kSr),
+                                                 sig::vowel(230.0, kVowel, 0.1, kSr), sig::silence(0.3, kSr)}), 24);
+    REQUIRE(run({"pitch", "--in", t.str("in.wav"), "--mode", "correct", "--strength", "1.0", "--out-dir", t.str("o")}) == 0);
+    const auto notes = readNotes(t.path / "o" / "notes.csv");
+    REQUIRE(notes.size() == 2);
+    const auto full = [](double c) { return std::round(c / 100.0) * 100.0 - c; };
+    INFO("long " << notes[0][1] - notes[0][0] << " s shift " << notes[0][3] << "; short " << notes[1][1] - notes[1][0] << " s shift " << notes[1][3]);
+    CHECK(notes[0][3] == Catch::Approx(full(notes[0][2])).margin(0.05));
+    CHECK(std::fabs(full(notes[1][2])) > 15.0);
+    CHECK(std::fabs(notes[1][3]) < 0.75 * std::fabs(full(notes[1][2])));
+    CHECK(notes[1][3] * full(notes[1][2]) >= 0.0); // same direction, never past the semitone
 }
 
 namespace
