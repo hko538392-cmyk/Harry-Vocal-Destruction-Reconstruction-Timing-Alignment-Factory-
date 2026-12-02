@@ -25,8 +25,10 @@ namespace hvda
 ///
 /// Cepstral order: sr / (2 f0) follows the harmonic peaks without resolving them (half the harmonic
 /// quefrency sr / f0); e.g. at 48 kHz, 266 at 90 Hz, 120 at 200 Hz, 60 at 400 Hz and 40 at 599 Hz
-/// (400 Hz shifted +7 st). f0 below 60 Hz (fry) uses 60 Hz; an unvoiced track frame inside a
-/// shiftable run uses 120 Hz; the order is capped at fftSize / 4.
+/// (400 Hz shifted +7 st). f0 below 60 Hz (fry) uses 60 Hz; where the track is unvoiced inside a
+/// shiftable run (onsets not yet voiced, mid-vowel dropouts) the nearest voiced track frame inside the
+/// same run gives f0; a run with no voiced frame uses a conservatively high 400 Hz (a low order: a
+/// wrong guess over-smooths instead of resolving harmonics); the order is capped at fftSize / 4.
 ///
 /// Frames: Hann analysis and synthesis windows of fftSize / 2 samples (21.3 ms at 48 kHz for the
 /// default 2048), zero-padded to fftSize (the padding holds the correction filter's impulse response
@@ -64,6 +66,7 @@ public:
     /// fftSize must be a power of two >= 256, else std::invalid_argument.
     explicit FormantCorrector(double sr, int fftSize = 2048);
 
+    /// `shift` and `formantSemis` values are in CENTS (PitchMap units): formantSemis = +200 is +2 st.
     void apply(const AudioBuffer& original, AudioBuffer& shifted, const PitchTrack& track, const PitchMap& shift,
                const std::vector<Segment>& segments, const PitchMap& formantSemis) const;
 

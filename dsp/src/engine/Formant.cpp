@@ -17,7 +17,9 @@ constexpr double kTeStopDb = 2.0;        ///< true envelope: stop when no bin si
 constexpr int kTeMaxIter = 80;
 constexpr double kFloorDb = -120.0;      ///< log-spectrum floor relative to the frame's peak bin
 constexpr double kOrderMinHz = 60.0;     ///< f0 used for the order never drops below this (fry)
-constexpr double kFallbackHz = 120.0;    ///< f0 when the track is unvoiced inside a shiftable run
+/// f0 for a run with no voiced track frame at all: conservatively high (order 60 at 48 kHz), so a wrong
+/// guess over-smooths the envelope instead of resolving harmonics into a comb filter.
+constexpr double kFallbackHz = 400.0;
 
 bool shiftable(SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; }
 
@@ -32,6 +34,33 @@ int orderFor(double sr, double hz, int maxOrder)
 {
     const int o = static_cast<int>(std::floor(sr / (2.0 * std::max(hz, kOrderMinHz))));
     return std::clamp(o, 8, maxOrder);
+}
+
+/// f0 at `pos` inside the run [ra, rb): track.hzAt(pos) when voiced there; otherwise the f0 of the
+/// voiced track frame inside the run nearest to pos (onsets the tracker has not yet voiced, mid-vowel
+/// dropouts); kFallbackHz when the run has no voiced frame.
+double runF0(const PitchTrack& track, int64_t pos, int64_t ra, int64_t rb)
+{
+    const double hz = track.hzAt(pos);
+    if (hz > 0.0)
+        return hz;
+    if (track.frames.empty() || track.hop <= 0)
+        return kFallbackHz;
+    const int64_t first = track.frames.front().samplePos, nf = static_cast<int64_t>(track.frames.size());
+    const auto idx = [&](int64_t p) { return std::clamp((p - first) / track.hop, int64_t{0}, nf - 1); };
+    const int64_t lo = idx(ra), hi = idx(rb - 1), c = std::clamp(idx(pos), lo, hi);
+    const auto ok = [&](int64_t i) {
+        const PitchFrame& f = track.frames[static_cast<size_t>(i)];
+        return f.voiced && f.hz > 0.0f && f.samplePos >= ra && f.samplePos < rb;
+    };
+    for (int64_t d = 0; c - d >= lo || c + d <= hi; ++d)
+    {
+        if (c - d >= lo && ok(c - d))
+            return track.frames[static_cast<size_t>(c - d)].hz;
+        if (c + d <= hi && ok(c + d))
+            return track.frames[static_cast<size_t>(c + d)].hz;
+    }
+    return kFallbackHz;
 }
 } // namespace
 
@@ -150,9 +179,7 @@ void FormantCorrector::apply(const AudioBuffer& original, AudioBuffer& shifted, 
             lastFrame = k;
             const int64_t c = k * hop_, w0 = c - halfWin;
             const int64_t probe = std::clamp(c, ra, rb - 1);
-            double f0 = track.hzAt(probe);
-            if (!(f0 > 0.0))
-                f0 = kFallbackHz;
+            const double f0 = runF0(track, probe, ra, rb);
             const double ratio = std::pow(2.0, shift.centsAtExact(static_cast<double>(probe)) / 1200.0);
             const double fRatio = std::pow(2.0, formantSemis.centsAtExact(static_cast<double>(probe)) / 1200.0);
             const int ordO = orderFor(sr_, f0, maxOrder), ordS = orderFor(sr_, f0 * ratio, maxOrder);
