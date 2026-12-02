@@ -50,5 +50,16 @@ slope / curvature. Engine isolation variants: grain2, grain3, nolevel, noformant
                                     [--ids=p01,p05] [--variants=base,grain2,signalsmith,identity] [--no-wav]
 
 - Writes `humanize_pNN.md` (and WAVs unless `--no-wav`) under `tools/spike/out/<out>/` (git-ignored).
+- `--engine=residual` (task 6.10, Phase A spike): residual-excited PSOLA against production at +/-200 c.
+  Whole-take LPC (PitchMarks' conventions: pre-emphasis 0.97, 25 ms Hann, 5 ms hop, 100 Hz lag
+  window, order 4 + sr/1000) kept as reflection coefficients interpolated per sample; FIR-lattice
+  inverse filter, the production GrainEngine on the excitation, all-pole-lattice re-filter, gain staging,
+  production's untouched samples copied from the source (Rule #1), then FormantCorrector. Writes
+  `pNN_{p200,m200}_{prod,resid}.wav`, `blind/pNN_{p200,m200}/{X1,X2}.wav` + `key.json`,
+  `residual_takes.md` and `residual_summary.md` (6.9-format tables, go/no-go arithmetic). Isolation
+  variants via `--variants=`: resid, resid_o24, resid_o80, resid_hold, resid_nofc, resid_nogain,
+  resid_smooth, resid_o24s.
+- `--make-synth` writes four synthetic all-pole vowels (150 / 300 Hz, clean / breathy) and
+  `synth_list.txt` under `tools/spike/out/<out>/`, a control for the residual hypothesis.
 - `HVDA_PROBE=t0,t1` prints per-frame flux, `HVDA_SPIKES=1` flux-spike times, `HVDA_ACF=1` the
   consecutive-period-distance autocorrelation (stderr).
