@@ -74,6 +74,13 @@ public:
     const std::vector<EditOp>& ops() const { return ops_; }
     /// Bumped by every successful append/undo/redo.
     uint64_t revision() const { return revision_; }
+    /// The undone ops, in undo order (the next redo() re-applies the LAST element).
+    const std::vector<EditOp>& redoOps() const { return redo_; }
+    /// The highest seq ever assigned (never decreases, even across undo).
+    uint64_t lastSeq() const { return lastSeq_; }
+    /// Rebuilds a list from persisted parts (used by the state codec). No validation beyond keeping
+    /// lastSeq at least as large as every seq present, so later appends can never reuse a seq.
+    static EditList fromParts(std::vector<EditOp> ops, std::vector<EditOp> redo, uint64_t lastSeq, uint64_t revision);
     /// Active ops with seq > `seq`, oldest first (pass the last seq you have seen; 0 for everything).
     std::vector<EditOp> diffSince(uint64_t seq) const;
 
