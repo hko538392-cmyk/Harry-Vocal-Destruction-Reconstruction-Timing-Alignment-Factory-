@@ -14,14 +14,18 @@ namespace hvda
 /// cache (pitch marks + segments) for grain placement.
 ///
 /// Layout. Segments are grouped into regions. Shiftable regions are maximal runs of Voiced/Creak
-/// segments (a Creak run with no Voiced segment in it is "isolated": it takes the PitchMap value of the
-/// nearest Voiced segment within 300 ms, measured edge to edge, else it is rigid). Rigid regions are
-/// Silence / Breath / Unvoiced (and unshifted isolated Creak, and any shiftable segment whose pitch is
-/// 0 throughout and whose TimeMap is a pure integer translation across it: those are copied bit for
-/// bit). A rigid region is copied unchanged (minus crossfade zones, below) and moved by its start: it
-/// lands at outAt(start) and keeps its length (never pitch-shifted or stretched, design #1). A shiftable region fills the output
-/// between its rigid neighbours (start = previous rigid end, end = outAt(end); at least 1/4 of its
-/// source length), following the TimeMap's shape scaled to fit: stretch is absorbed by voiced audio.
+/// segments. Creak is shifted with its note: it takes the PitchMap value at the nearest edge of the
+/// nearest Voiced segment within 300 ms (an adjacent note wins at distance 0); an isolated Creak run
+/// with no Voiced segment that close is rigid. Rigid regions are Silence / Breath / Unvoiced (and
+/// unshifted isolated Creak). A shiftable segment whose pitch is 0 throughout and whose TimeMap is a
+/// pure integer translation is copied bit for bit only if, at placement time, it would land exactly at
+/// that translation offset; otherwise it stays shiftable and absorbs the TimeMap change, so 0 c and
+/// +1 c give the same timeline. A rigid region is copied unchanged (minus crossfade zones, below) and
+/// keeps its length (never pitch-shifted or stretched, design #1): after a shiftable region it lands at
+/// outAt(start); inside a run of rigid segments it moves with the run's start (a TimeMap change inside
+/// an all-rigid run has nothing to absorb it). A shiftable region fills the output between its rigid
+/// neighbours (start = previous rigid end, end = outAt(end); at least 1/4 of its source length),
+/// following the TimeMap's shape scaled to fit: stretch is absorbed by voiced audio.
 ///
 /// Shiftable regions. TD-PSOLA on the pitch marks inside the region: a mark interval > 1.6x the median
 /// of its (up to four) neighbouring intervals between Voiced marks is a missed mark and is split with
@@ -35,7 +39,12 @@ namespace hvda
 /// neighbouring marks), read at the exact fractional offset (16-tap Kaiser-sinc) from the source minus
 /// its local mean (zero-phase < 35 Hz component: DC / rumble; this is the "per-grain mean removal"),
 /// overlap-added and divided by the window sum (floored at 0.5, so octave-down gaps taper instead of
-/// being amplified). The local mean is added back unshifted at the mapped source time.
+/// being amplified). Window-sum normalisation averages grains of different waveform phase, so its level
+/// drifts with the ratio; a level-match gain on the voice band restores it: per synthesis mark,
+/// sqrt(source mean square over 2 analysis periods / output mean square over 2 synthesis periods),
+/// clamped to +/-12 dB, Hann-smoothed over +/-12.5 ms of the global mark sequence, linear between marks,
+/// and exactly 1 where the ratio is exactly 1 across the kernel. The local mean is added back unshifted
+/// at the mapped source time.
 /// Joins between shiftable and rigid regions get a 5 ms crossfade placed inside the rigid region (the
 /// PSOLA output continues 5 ms into it): equal-power for the voice band, linear for the coherent local
 /// mean. Shifted voice is therefore never blended with an unshifted copy of itself; the rigid region is

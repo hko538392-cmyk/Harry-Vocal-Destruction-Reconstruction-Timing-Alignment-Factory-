@@ -22,6 +22,10 @@ constexpr double kKaiserBeta = 8.0;
 constexpr double kLfBinSec = 0.001;   ///< local-mean bins (triangle-averaged, ~1 kHz rate)
 constexpr int kLfHalfTaps = 200;      ///< +/- 200 bins (~200 ms) zero-phase lowpass
 constexpr double kLfCutoffHz = 35.0;  ///< local mean = everything below ~35 Hz (DC, rumble)
+constexpr double kLevelKernelHalfSec = 0.0125; ///< level-match gain smoothing: Hann, +/- 12.5 ms
+constexpr double kLevelMinGain = 0.25;         ///< level-match clamp: +/- 12 dB
+constexpr double kLevelMaxGain = 4.0;
+constexpr double kLevelEps = 1e-10;            ///< mean-square floor: silence reads as gain 1
 
 bool isShiftable(SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; }
 
@@ -50,8 +54,14 @@ struct Region
 {
     int64_t a = 0, b = 0; ///< source [a, b)
     bool shift = false;
-    bool override = false; ///< isolated creak: constant cents from the nearest voiced segment
-    double overrideCents = 0.0;
+    /// Creak spans (attached or isolated) shifted with their note: constant cents taken from the
+    /// nearest Voiced segment's edge, instead of the PitchMap at their own time.
+    struct Override
+    {
+        int64_t a, b;
+        double cents;
+    };
+    std::vector<Override> overrides;
     int64_t B0 = 0, B1 = 0; ///< output [B0, B1)
     // Internal map of a shiftable region: out(s) = B0 + (time.outAtExact(s) - Qa) * scale.
     double Qa = 0.0, scale = 1.0;
@@ -91,10 +101,18 @@ public:
 
     Layout plan() const
     {
+        enum class Kind
+        {
+            Rigid,
+            Shift,
+            Candidate ///< zero pitch + integer translation: rigid iff it lands at its own offset
+        };
         struct Piece
         {
             int64_t a, b;
-            bool shift, override;
+            Kind kind;
+            int64_t off;       ///< Candidate: its translation offset
+            bool override;     ///< Creak with its note's constant cents
             double cents;
         };
         std::vector<Piece> pieces;
@@ -103,7 +121,7 @@ public:
         {
             if (!isShiftable(segs_[i].cls))
             {
-                pieces.push_back({segs_[i].start, segs_[i].end, false, false, 0.0});
+                pieces.push_back({segs_[i].start, segs_[i].end, Kind::Rigid, 0, false, 0.0});
                 ++i;
                 continue;
             }
@@ -111,71 +129,89 @@ public:
             bool hasVoiced = false;
             while (j < segs_.size() && isShiftable(segs_[j].cls))
                 hasVoiced |= segs_[j++].cls == SegmentClass::Voiced;
-            bool override = false, rigidRun = false;
-            double cents = 0.0;
-            if (!hasVoiced)
-            {
-                override = isolatedCreakCents(segs_[i].start, segs_[j - 1].end, cents);
-                rigidRun = !override;
-            }
             for (size_t k = i; k < j; ++k)
             {
                 const auto& s = segs_[k];
+                // Creak (attached or isolated) takes the nearest Voiced edge's cents within 300 ms;
+                // an isolated run with no voiced segment that close stays rigid.
+                bool override = false;
+                double cents = 0.0;
+                if (s.cls == SegmentClass::Creak)
+                {
+                    override = nearestVoicedCents(s.start, s.end, cents);
+                    if (!override && !hasVoiced)
+                    {
+                        pieces.push_back({s.start, s.end, Kind::Rigid, 0, false, 0.0});
+                        continue;
+                    }
+                }
                 const bool zeroPitch = override ? cents == 0.0 : pitchZero(s.start, s.end);
-                const bool identity = rigidRun || (zeroPitch && timeTranslation(s.start, s.end));
-                pieces.push_back({s.start, s.end, !identity, override, cents});
+                int64_t off = 0;
+                const bool cand = zeroPitch && timeTranslation(s.start, s.end, off);
+                pieces.push_back({s.start, s.end, cand ? Kind::Candidate : Kind::Shift, off, override, cents});
             }
             i = j;
         }
 
+        // Placement. A rigid region lands where its predecessor ends: at outAt(start) after a shiftable
+        // region (which ends at outAt(its end)), else contiguous with the rigid run it extends. A
+        // Candidate is copied bit for bit only if it would land exactly at its own translation offset;
+        // otherwise it stays shiftable so it absorbs the TimeMap change (a 0 c and a +1 c edit then
+        // produce the same timeline).
         Layout L;
+        const auto shiftEnd = [&](const Region& r, int64_t srcEnd) {
+            const auto minLen = std::max<int64_t>(
+                1, static_cast<int64_t>(kMinVoicedOutFraction * static_cast<double>(srcEnd - r.a)));
+            return std::max(std::llround(time_.outAtExact(static_cast<double>(srcEnd))), r.B0 + minLen);
+        };
+        const auto finalize = [&](Region& r, int64_t B1) {
+            r.B1 = B1;
+            if (!r.shift)
+                return;
+            r.Qa = time_.outAtExact(static_cast<double>(r.a));
+            const double Qb = time_.outAtExact(static_cast<double>(r.b));
+            if (Qb > r.Qa)
+                r.scale = static_cast<double>(B1 - r.B0) / (Qb - r.Qa);
+            else
+            {
+                r.useMap = false;
+                r.scale = static_cast<double>(B1 - r.B0) / static_cast<double>(r.b - r.a);
+            }
+        };
         for (const auto& p : pieces)
         {
-            if (!L.regions.empty())
+            int64_t Bnext;
+            if (L.regions.empty())
+                Bnext = std::llround(time_.outAtExact(static_cast<double>(p.a)));
+            else if (L.regions.back().shift)
+                Bnext = shiftEnd(L.regions.back(), p.a);
+            else
+                Bnext = L.regions.back().B0 + (p.a - L.regions.back().a);
+            const bool shift = p.kind == Kind::Shift || (p.kind == Kind::Candidate && Bnext - p.a != p.off);
+            if (!L.regions.empty() && L.regions.back().shift == shift)
             {
                 auto& r = L.regions.back();
-                if (r.shift == p.shift && (!p.shift || (r.override == p.override && r.overrideCents == p.cents)))
-                {
-                    r.b = p.b;
-                    continue;
-                }
+                r.b = p.b;
+                if (shift && p.override)
+                    r.overrides.push_back({p.a, p.b, p.cents});
+                continue;
             }
+            if (!L.regions.empty())
+                finalize(L.regions.back(), Bnext);
             Region r;
             r.a = p.a;
             r.b = p.b;
-            r.shift = p.shift;
-            r.override = p.override;
-            r.overrideCents = p.cents;
+            r.shift = shift;
+            r.B0 = Bnext;
+            if (shift && p.override)
+                r.overrides.push_back({p.a, p.b, p.cents});
             L.regions.push_back(r);
         }
         if (L.regions.empty())
             return L;
-
-        int64_t B = std::llround(time_.outAtExact(static_cast<double>(L.regions.front().a)));
-        for (auto& r : L.regions)
-        {
-            r.B0 = B;
-            const int64_t len = r.b - r.a;
-            if (!r.shift)
-                B += len;
-            else
-            {
-                const int64_t target = std::llround(time_.outAtExact(static_cast<double>(r.b)));
-                const auto minLen = std::max<int64_t>(1, static_cast<int64_t>(kMinVoicedOutFraction * static_cast<double>(len)));
-                B = std::max(target, B + minLen);
-                r.Qa = time_.outAtExact(static_cast<double>(r.a));
-                const double Qb = time_.outAtExact(static_cast<double>(r.b));
-                if (Qb > r.Qa)
-                    r.scale = static_cast<double>(B - r.B0) / (Qb - r.Qa);
-                else
-                {
-                    r.useMap = false;
-                    r.scale = static_cast<double>(B - r.B0) / static_cast<double>(len);
-                }
-            }
-            r.B1 = B;
-        }
-        L.length = B;
+        auto& last = L.regions.back();
+        finalize(last, last.shift ? shiftEnd(last, last.b) : last.B0 + (last.b - last.a));
+        L.length = last.B1;
         return L;
     }
 
@@ -193,7 +229,7 @@ private:
     }
 
     /// TimeMap is a pure integer translation across [a, b].
-    bool timeTranslation(int64_t a, int64_t b) const
+    bool timeTranslation(int64_t a, int64_t b, int64_t& offOut) const
     {
         const double off = time_.outAtExact(static_cast<double>(a)) - static_cast<double>(a);
         if (off != std::floor(off) || time_.outAtExact(static_cast<double>(b)) - static_cast<double>(b) != off)
@@ -201,12 +237,13 @@ private:
         for (const auto& k : time_.srcToOut)
             if (k.first > a && k.first < b && static_cast<double>(k.second - k.first) != off)
                 return false;
+        offOut = static_cast<int64_t>(off);
         return true;
     }
 
-    /// Ruling: a Creak run with no Voiced segment takes the PitchMap value at the nearest point of the
-    /// nearest Voiced segment within 300 ms (edge to edge; ties prefer the earlier one).
-    bool isolatedCreakCents(int64_t a, int64_t b, double& cents) const
+    /// Ruling: Creak takes the PitchMap value at the nearest point of the nearest Voiced segment within
+    /// 300 ms (edge to edge, so an adjacent note wins at distance 0; ties prefer the earlier one).
+    bool nearestVoicedCents(int64_t a, int64_t b, double& cents) const
     {
         const auto reach = static_cast<int64_t>(std::llround(kIsolatedCreakReachSec * sr_));
         int64_t best = reach + 1, point = 0;
@@ -322,8 +359,9 @@ double rigidSample(const std::vector<float>& x, int64_t s)
 
 struct Grain
 {
-    double t;   ///< output centre
-    size_t idx; ///< analysis mark
+    double t;          ///< output centre
+    size_t idx;        ///< analysis mark
+    bool unity = true; ///< ratio exactly 1 at this mark (level match leaves it alone)
 };
 } // namespace
 
@@ -560,7 +598,11 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
                 return (u - G[k] <= G[k + 1] - u) ? k : k + 1;
             };
             const auto ratioAt = [&](double u) {
-                const double c = noPitch ? 0.0 : (r.override ? r.overrideCents : pitch.centsAtExact(u));
+                double c = noPitch ? 0.0 : pitch.centsAtExact(u);
+                const double uc = std::clamp(u, static_cast<double>(r.a), static_cast<double>(r.b - 1));
+                for (const auto& o : r.overrides)
+                    if (!noPitch && uc >= static_cast<double>(o.a) && uc < static_cast<double>(o.b))
+                        c = o.cents;
                 return std::exp2(c / 1200.0);
             };
             const auto touches = [&](const Grain& g) {
@@ -577,7 +619,8 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
                 t -= halfL(idx) / ratioAt(u);
                 if (t <= stopLo)
                     break;
-                const Grain g{t, nearest(srcOf(r, time, t))};
+                const double ut = srcOf(r, time, t);
+                const Grain g{t, nearest(ut), ratioAt(ut) == 1.0};
                 if (touches(g))
                     back.push_back(g);
             }
@@ -587,28 +630,70 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
             {
                 const double u = srcOf(r, time, t);
                 const size_t idx = nearest(u);
-                const Grain g{t, idx};
+                const double ratio = ratioAt(u);
+                const Grain g{t, idx, ratio == 1.0};
                 if (touches(g))
                     grains.push_back(g);
-                t += halfR(idx) / ratioAt(u);
+                t += halfR(idx) / ratio;
             }
         }
 
-        // Only grains touching [lo, hi) matter for this call; their contribution to each sample is
-        // accumulated in ascending grain order whatever the range, so sums are bit-identical.
+        // --- level match (voice band only). Window-sum normalisation averages overlapping grains of
+        // different waveform phase, so the output level drifts with the ratio (-10..0 dB). Per
+        // synthesis mark k: g_k = sqrt(E_src / E_out), E_src = mean square of the source voice band over
+        // 2 analysis periods around its mark, E_out = mean square of the normalised output over the
+        // matching 2 synthesis periods around t_k; clamped to +/-12 dB, smoothed over the global mark
+        // sequence (Hann, +/-12.5 ms, fixed order), interpolated linearly between marks. Everything
+        // derives from the global grain list; the voice band is rendered over a margin around [lo, hi)
+        // covering the kernel plus the measurement windows, so sub-ranges stay bit-identical. ---
+        const size_t ng = grains.size();
+        std::vector<double> pout(ng, 1.0);
+        double maxSp = 1.0;
+        for (size_t k = 0; k < ng; ++k)
+        {
+            const double tp = k > 0 ? grains[k - 1].t : grains[k].t - (ng > 1 ? grains[1].t - grains[0].t : 1.0);
+            const double tn = k + 1 < ng ? grains[k + 1].t : grains[k].t + (ng > 1 ? grains[k].t - grains[k - 1].t : 1.0);
+            pout[k] = std::max(1.0, 0.5 * (tn - tp));
+            maxSp = std::max(maxSp, pout[k]);
+        }
+        const double H = kLevelKernelHalfSec * sr_;
+        // Smoothed gains are needed for marks within maxSp of [lo, hi) (interpolation neighbours), raw
+        // gains for marks within H of those, voice-band output over each raw mark's window.
+        const double needLo = static_cast<double>(lo) - maxSp, needHi = static_cast<double>(hi) + maxSp;
+        const double rawLo = needLo - H, rawHi = needHi + H;
+        const int64_t elo = static_cast<int64_t>(std::floor(rawLo - maxSp)) - 1;
+        const int64_t ehi = static_cast<int64_t>(std::ceil(rawHi + maxSp)) + 1;
+        size_t raw0 = ng, raw1 = 0; // raw-needed marks [raw0, raw1)
+        for (size_t k = 0; k < ng; ++k)
+            if (grains[k].t >= rawLo && grains[k].t <= rawHi)
+            {
+                raw0 = std::min(raw0, k);
+                raw1 = k + 1;
+            }
+        if (raw0 > raw1)
+            raw0 = raw1;
+        const auto srcHalf = [&](size_t idx) { return 0.5 * (halfL(idx) + halfR(idx)); };
+
+        // Grains touching the extended range; accumulated in ascending grain order whatever the range.
         std::vector<Grain> live;
         for (const auto& g : grains)
-            if (g.t + halfR(g.idx) > static_cast<double>(lo) && g.t - halfL(g.idx) < static_cast<double>(hi))
+            if (g.t + halfR(g.idx) > static_cast<double>(elo) && g.t - halfL(g.idx) < static_cast<double>(ehi))
                 live.push_back(g);
 
-        // --- source span needed (grain reads + local-mean reads incl. rigid neighbours' zones) ---
+        // --- source span needed (grain reads, level windows, local-mean reads incl. rigid zones) ---
         double spanLo = srcOf(r, time, static_cast<double>(lo)), spanHi = srcOf(r, time, static_cast<double>(hi));
         int64_t hfLo = static_cast<int64_t>(std::floor(spanLo)), hfHi = static_cast<int64_t>(std::ceil(spanHi));
         for (const auto& g : live)
         {
             const double D = G[g.idx] - g.t;
-            hfLo = std::min(hfLo, static_cast<int64_t>(std::floor(static_cast<double>(lo) + D)) - kSincHalf - 1);
-            hfHi = std::max(hfHi, static_cast<int64_t>(std::ceil(static_cast<double>(hi) + D)) + kSincHalf + 1);
+            hfLo = std::min(hfLo, static_cast<int64_t>(std::floor(static_cast<double>(elo) + D)) - kSincHalf - 1);
+            hfHi = std::max(hfHi, static_cast<int64_t>(std::ceil(static_cast<double>(ehi) + D)) + kSincHalf + 1);
+        }
+        for (size_t k = raw0; k < raw1; ++k)
+        {
+            const double m = G[grains[k].idx], h = srcHalf(grains[k].idx);
+            hfLo = std::min(hfLo, static_cast<int64_t>(std::floor(m - h)) - 1);
+            hfHi = std::max(hfHi, static_cast<int64_t>(std::ceil(m + h)) + 1);
         }
         const int64_t offPrev = zPrev > 0 ? regions[ri - 1].rigidOffset() : 0;
         const int64_t offNext = zNext > 0 ? regions[ri + 1].rigidOffset() : 0;
@@ -653,23 +738,30 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
                 v /= sum;
         }
 
-        const size_t len = static_cast<size_t>(hi - lo);
-        std::vector<double> den(len, 0.0), num(len);
+        // --- normalised voice band per channel over [elo, ehi); level energies summed over channels
+        // (one gain for all channels: identical grains per channel) ---
+        const size_t elen = static_cast<size_t>(ehi - elo);
+        std::vector<double> den(elen, 0.0);
+        std::vector<std::vector<double>> hfOut(nch, std::vector<double>(elen, 0.0));
+        std::vector<LocalMean> means;
+        means.reserve(nch);
+        std::vector<double> eSrc(ng, 0.0), eOut(ng, 0.0);
         std::vector<double> hf(static_cast<size_t>(hfHi - hfLo + 1));
         for (size_t c = 0; c < nch; ++c)
         {
-            const LocalMean lm(in.data[c], lfBin_, lfTaps_, spanLo, spanHi);
+            means.emplace_back(in.data[c], lfBin_, lfTaps_, spanLo, spanHi);
+            const LocalMean& lm = means.back();
             for (int64_t s = hfLo; s <= hfHi; ++s)
                 hf[static_cast<size_t>(s - hfLo)] = lm.sample(s) - lm.at(static_cast<double>(s));
-            std::fill(num.begin(), num.end(), 0.0);
+            auto& num = hfOut[c];
 
             for (size_t gi = 0; gi < live.size(); ++gi)
             {
                 const auto& g = live[gi];
                 const auto& T = gt[gi];
                 const double L = halfL(g.idx), R = halfR(g.idx);
-                const int64_t n0 = std::max(lo, static_cast<int64_t>(std::floor(g.t - L)) + 1);
-                const int64_t n1 = std::min(hi, static_cast<int64_t>(std::ceil(g.t + R)));
+                const int64_t n0 = std::max(elo, static_cast<int64_t>(std::floor(g.t - L)) + 1);
+                const int64_t n1 = std::min(ehi, static_cast<int64_t>(std::ceil(g.t + R)));
                 for (int64_t t = n0; t < n1; ++t)
                 {
                     const double tau = static_cast<double>(t) - g.t;
@@ -690,17 +782,97 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
                         for (int k = 0; k < 2 * kSincHalf; ++k)
                             v += T.taps[k] * hf[static_cast<size_t>(base - kSincHalf + 1 + k)];
                     }
-                    const auto q = static_cast<size_t>(t - lo);
+                    const auto q = static_cast<size_t>(t - elo);
                     num[q] += w * v;
                     if (c == 0)
                         den[q] += w;
                 }
             }
+            if (c == 0)
+                for (auto& d : den)
+                    d = std::max(d, kNormFloor);
+            for (size_t q = 0; q < elen; ++q)
+                num[q] /= den[q];
 
+            for (size_t k = raw0; k < raw1; ++k)
+            {
+                const double m = G[grains[k].idx], h = srcHalf(grains[k].idx);
+                double e = 0.0;
+                int64_t cnt = 0;
+                for (int64_t s = static_cast<int64_t>(std::ceil(m - h)); static_cast<double>(s) < m + h; ++s, ++cnt)
+                    e += hf[static_cast<size_t>(s - hfLo)] * hf[static_cast<size_t>(s - hfLo)];
+                eSrc[k] += e / static_cast<double>(std::max<int64_t>(1, cnt));
+                const double t = grains[k].t, po = pout[k];
+                e = 0.0;
+                cnt = 0;
+                for (int64_t s = static_cast<int64_t>(std::ceil(t - po)); static_cast<double>(s) < t + po; ++s, ++cnt)
+                    e += num[static_cast<size_t>(s - elo)] * num[static_cast<size_t>(s - elo)];
+                eOut[k] += e / static_cast<double>(std::max<int64_t>(1, cnt));
+            }
+        }
+        std::vector<double> graw(ng, 1.0), gsm(ng, 1.0);
+        for (size_t k = raw0; k < raw1; ++k)
+            graw[k] = std::clamp(std::sqrt((eSrc[k] + kLevelEps) / (eOut[k] + kLevelEps)), kLevelMinGain, kLevelMaxGain);
+        size_t need0 = ng, need1 = 0;
+        for (size_t k = raw0; k < raw1; ++k)
+        {
+            if (grains[k].t < needLo || grains[k].t > needHi)
+                continue;
+            need0 = std::min(need0, k);
+            need1 = k + 1;
+            double acc = 0.0, wsum = 0.0;
+            bool unity = true;
+            for (size_t j = raw0; j < raw1; ++j)
+            {
+                const double d = grains[j].t - grains[k].t;
+                if (d <= -H || d >= H)
+                    continue;
+                const double w = 0.5 + 0.5 * std::cos(kPi * d / H);
+                acc += w * graw[j];
+                wsum += w;
+                unity = unity && grains[j].unity;
+            }
+            // Ratio exactly 1 across the kernel (pure stretch, no-marks fallback): grains overlap in
+            // phase, so the level is already right; leave it bit-for-bit unscaled.
+            gsm[k] = unity ? 1.0 : acc / wsum;
+        }
+        const auto gainAt = [&](double t) {
+            if (need0 >= need1)
+                return 1.0;
+            if (t <= grains[need0].t)
+                return gsm[need0];
+            if (t >= grains[need1 - 1].t)
+                return gsm[need1 - 1];
+            size_t k = need0;
+            while (k + 2 < need1 && grains[k + 1].t <= t)
+                ++k;
+            const double f = (t - grains[k].t) / (grains[k + 1].t - grains[k].t);
+            return (1.0 - f) * gsm[k] + f * gsm[k + 1];
+        };
+        std::vector<double> gainBuf(static_cast<size_t>(hi - lo));
+        {
+            size_t k = need0;
             for (int64_t t = lo; t < hi; ++t)
             {
-                const auto q = static_cast<size_t>(t - lo);
-                const double hfP = num[q] / std::max(den[q], kNormFloor);
+                const double tt = static_cast<double>(t);
+                if (need0 < need1 && tt > grains[need0].t && tt < grains[need1 - 1].t)
+                {
+                    while (k + 2 < need1 && grains[k + 1].t <= tt)
+                        ++k;
+                    const double f = (tt - grains[k].t) / (grains[k + 1].t - grains[k].t);
+                    gainBuf[static_cast<size_t>(t - lo)] = (1.0 - f) * gsm[k] + f * gsm[k + 1];
+                }
+                else
+                    gainBuf[static_cast<size_t>(t - lo)] = gainAt(tt);
+            }
+        }
+
+        for (size_t c = 0; c < nch; ++c)
+        {
+            const LocalMean& lm = means[c];
+            for (int64_t t = lo; t < hi; ++t)
+            {
+                const double hfP = hfOut[c][static_cast<size_t>(t - elo)] * gainBuf[static_cast<size_t>(t - lo)];
                 const double lfP = lm.at(srcOf(r, time, static_cast<double>(t)));
                 double y = hfP + lfP;
                 // Inside a rigid neighbour's zone: equal-power for the voice band (shifted vs unshifted
