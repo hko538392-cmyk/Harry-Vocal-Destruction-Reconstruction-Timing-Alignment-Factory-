@@ -45,8 +45,8 @@ include(cmake/Dependencies.cmake)
 
 enable_testing()
 add_subdirectory(dsp)
-# Before tests/: the spike CLI library is linked into hvda_tests when present.
-if(HVDA_BUILD_SPIKE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/spike/CMakeLists.txt")
+# Before tests/: hvda_spike_lib is always built (its test runs in every config); the CLI executables stay behind HVDA_BUILD_SPIKE.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/spike/CMakeLists.txt")
   add_subdirectory(tools/spike)
 endif()
 add_subdirectory(tests)

@@ -51,7 +51,7 @@ Audible consonant smearing: pending Harry's listening.
 
 Purpose: separate tracker faults from shifter faults.
 
-Method: Harry marks reference spots on 3 VOID rap takes: `time_s,f0_hz` rows on a 10 ms grid over the marked
+Method: Harry marks reference spots on 3 rap takes (anonymised ids): `time_s,f0_hz` rows on a 10 ms grid over the marked
 passages, `f0_hz = 0` where unvoiced. Then `hvda_spike trackerr --in take.wav --ref ref.csv` compares each
 reference frame with the nearest tracker frame and reports
 
