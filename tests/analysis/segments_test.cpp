@@ -615,10 +615,13 @@ TEST_CASE("segments_h_noise_guard_low_voice", "[segments]")
                     const auto buf = sig::concat({sig::vowel(bd.f0, shapes[sh], 0.3, sr, bd.jitter, seed), h,
                                                   sig::vowel(bd.f0, shapes[sh], 0.3, sr, bd.jitter, seed + 100)});
                     const auto segs = classify(buf);
-                    fails += allIn(segs, sr, 0.305, 0.415,
-                                   [](SegmentClass c) { return c != SegmentClass::Voiced && c != SegmentClass::Creak; })
-                                 ? 0
-                                 : 1;
+                    const bool ok = allIn(segs, sr, 0.305, 0.415,
+                                          [](SegmentClass c) { return c != SegmentClass::Voiced && c != SegmentClass::Creak; });
+                    fails += ok ? 0 : 1;
+                    if (!ok)
+                        dump("h_noise fail db=" + std::to_string(int(bd.db)) + " f=" + std::to_string(int(bd.f0)) + " j=" +
+                                 std::to_string(int(bd.jitter)) + " seed=" + std::to_string(seed) + " shape=" + std::to_string(sh),
+                             sr, segs);
                 }
         metric("h_noise db=" + std::to_string(int(bd.db)) + " f=" + std::to_string(int(bd.f0)) + " j=" +
                    std::to_string(int(bd.jitter)) + " fails",
@@ -690,4 +693,80 @@ TEST_CASE("segments_jitter_formants_tilt_stay_voiced", "[segments]")
                             return c == SegmentClass::Voiced || c == SegmentClass::Creak;
                         }));
                     }
+}
+
+TEST_CASE("segments_fast_delivery_guards", "[segments]")
+{
+    // Fast delivery (task 6.7): short syllables (120 ms vowels) around the consonant / breath / noise
+    // guards, at 110 / 150 / 220 Hz, clean and with 3 % period jitter. Recovering periodic voice the
+    // tracker missed must never pull these into Voiced/Creak (#1): a sibilant and a 15 ms burst stay
+    // Unvoiced, loud white noise stays unshifted, a -45 dBFS breath stays Breath (also with mains hum
+    // 5-10 dB under it), and fry stays Creak. (A pure tone alone is periodic and is shifted like a hum
+    // sung on a note, as before.)
+    const auto shiftableCls = [](SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; };
+    for (double sr : kRates)
+        for (double f0 : {110.0, 150.0, 220.0})
+            for (double jitter : {0.0, 3.0})
+                for (uint32_t seed : {1u, 2u})
+                {
+                    CAPTURE(sr, f0, jitter, seed);
+                    const auto vowel = [&](uint32_t s) { return sig::vowel(f0, kFormants, 0.12, sr, jitter, s); };
+                    const auto ramped = [&](AudioBuffer b) {
+                        const auto ramp = at(0.010, sr);
+                        const auto len = static_cast<int64_t>(b.frames());
+                        for (int64_t i = 0; i < ramp && i < len / 2; ++i)
+                        {
+                            const auto g = static_cast<float>(static_cast<double>(i) / static_cast<double>(ramp));
+                            b.data[0][static_cast<size_t>(i)] *= g;
+                            b.data[0][static_cast<size_t>(len - 1 - i)] *= g;
+                        }
+                        return b;
+                    };
+                    // [vowel 120 ms][insert][vowel 120 ms][vowel 120 ms]: insert interior checked with 5 ms margins.
+                    const auto run = [&](const AudioBuffer& insert) {
+                        return classify(sig::concat({vowel(seed), insert, vowel(seed + 10), vowel(seed + 20)}));
+                    };
+                    const double t0 = 0.12 + 0.005;
+                    for (double amp : {0.1, 0.3})
+                    {
+                        const auto segs = run(ramped(sig::noiseBurst(0.06, sr, amp, 20u + seed, 4000.0)));
+                        CAPTURE(amp, describe(segs, sr));
+                        CHECK(allIn(segs, sr, t0 + 0.010, 0.18 - 0.015, [](SegmentClass c) { return c == SegmentClass::Unvoiced; }));
+                        CHECK(allIn(segs, sr, 0.0, 0.42, [](SegmentClass c) { return c != SegmentClass::Creak; }));
+                    }
+                    {
+                        const auto segs = run(ramped(sig::noiseBurst(0.06, sr, 0.3, 30u + seed)));
+                        CAPTURE(describe(segs, sr));
+                        CHECK(allIn(segs, sr, t0 + 0.010, 0.18 - 0.015, [&](SegmentClass c) { return !shiftableCls(c); }));
+                    }
+                    const double quiet = std::pow(10.0, -45.0 / 20.0);
+                    {
+                        const auto segs = run(scaledTo(sig::noiseBurst(0.12, sr, 0.5, 6u + seed), quiet));
+                        CAPTURE(describe(segs, sr));
+                        CHECK(allIn(segs, sr, t0 + 0.010, 0.24 - 0.005, [](SegmentClass c) { return c == SegmentClass::Breath; }));
+                    }
+                    {
+                        const auto segs = run(sig::noiseBurst(0.015, sr, 0.3, 4u + seed, 2000.0));
+                        CAPTURE(describe(segs, sr));
+                        CHECK(allIn(segs, sr, 0.120, 0.135, [](SegmentClass c) { return c == SegmentClass::Unvoiced; }));
+                    }
+                    for (double humHz : {100.0, 120.0})
+                    {
+                        for (double humDb : {-55.0, -50.0})
+                        {
+                            auto breath = scaledTo(sig::noiseBurst(0.12, sr, 0.5, 6u + seed), quiet);
+                            const auto hum = scaledTo(sig::sine(humHz, 0.12, sr), std::pow(10.0, humDb / 20.0));
+                            for (size_t i = 0; i < breath.frames(); ++i)
+                                breath.data[0][i] += hum.data[0][i];
+                            const auto segs = run(breath);
+                            CAPTURE(humHz, humDb, describe(segs, sr));
+                            CHECK(allIn(segs, sr, t0 + 0.010, 0.24 - 0.005, [](SegmentClass c) { return c == SegmentClass::Breath; }));
+                        }
+                    }
+                    {
+                        const auto segs = run(sig::pulses(45.0, 0.15, sr, {0.5}, 10.0));
+                        CAPTURE(describe(segs, sr));
+                        CHECK(allIn(segs, sr, t0 + 0.010, 0.27 - 0.015, [](SegmentClass c) { return c == SegmentClass::Creak; }));
+                    }
+                }
 }

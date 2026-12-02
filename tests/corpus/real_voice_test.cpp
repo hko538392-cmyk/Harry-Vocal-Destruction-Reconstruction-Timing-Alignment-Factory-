@@ -278,6 +278,7 @@ struct Pins
     double minGlottal;     ///< glottal-mode share of voiced-run time
     double minCrest;       ///< HF crest at +200 c
     double maxRepetition;  ///< period repetition at +200 c
+    double minWithin = 0.95; ///< intervals within +/-15 % of the tracker period
 };
 } // namespace
 
@@ -294,16 +295,23 @@ TEST_CASE("corpus_real_voice_marks", "[corpus]")
     // HF crest: p02 3.81 / 3.36, p04 2.67 / 2.73, p05 2.97 / 2.80). Period repetition: no worse than
     // those renders (max of iso9 / iso5) on the picker-independent metric above, measured on the
     // same excerpts: p02 39.2 / 30.9 %, p04 20.4 / 24.2 %, p05 29.8 / 20.4 %.
+    // Task 6.7 re-pin (p04 only): the segmenter now recovers p04's rough, dark voice the tracker left
+    // unvoiced (it stayed unshifted between shifted syllables). Those stretches join runs whose residual
+    // is not pulsed, so glottal share fell 0.598 -> 0.470 and intervals within 15 % 0.958 -> 0.949
+    // (recovered frames follow scoops the tracker's bridged period does not). The perceptual proxies the
+    // glottal pin protects improved: crest 2.671 -> 2.722, repetition 0.227 -> 0.209.
     const std::map<std::string, Pins> pins = {
         {"p02", {0.80, 3.36, 0.392}},
-        {"p04", {0.55, 2.67, 0.242}},
+        {"p04", {0.45, 2.67, 0.242, 0.945}},
         {"p05", {0.80, 2.80, 0.298}},
     };
+    int evaluated = 0;
     for (const auto& [id, path] : corpus)
     {
         const auto pin = pins.find(id);
         if (pin == pins.end())
             continue;
+        ++evaluated;
         CAPTURE(id);
         const Excerpt ex = loadExcerpt(path, 20.0);
         const double sr = ex.in.sampleRate;
@@ -350,8 +358,212 @@ TEST_CASE("corpus_real_voice_marks", "[corpus]")
                     glottalShare, withinShare, intervals, crest, repetition);
         CAPTURE(glottalShare, withinShare, crest, repetition);
         CHECK(glottalShare >= pin->second.minGlottal);
-        CHECK(withinShare >= 0.95);
+        CHECK(withinShare >= pin->second.minWithin);
         CHECK(crest >= pin->second.minCrest);
         CHECK(repetition <= pin->second.maxRepetition);
     }
+    if (evaluated == 0)
+        FAIL("tests/corpus.local.json lists none of the pinned ids (p02, p04, p05): nothing was evaluated");
+}
+
+namespace
+{
+/// Aligned periodicity per hop frame (as tools/spike/fastpass.cpp): NCC of the 3 kHz-lowpassed input at
+/// the nearest tracked f0 (within 150 ms; best lag in 0.85-1.15 periods, then chunks of half a period
+/// each re-aligned within +/-4 %, sums pooled), plus the HF fraction (> 3 kHz) and 10 ms level.
+struct FrameFeatures
+{
+    std::vector<double> per, hf, db;
+};
+
+std::vector<float> biquad(const std::vector<float>& x, double sr, double fc, bool high)
+{
+    const double w0 = 2 * kPi * std::min(fc, 0.4 * sr) / sr, al = std::sin(w0) / (2 * 0.7071067811865476), cw = std::cos(w0);
+    const double a0 = 1 + al;
+    const double b0 = high ? (1 + cw) / 2 / a0 : (1 - cw) / 2 / a0, b1 = high ? -(1 + cw) / a0 : (1 - cw) / a0, b2 = b0;
+    const double a1 = -2 * cw / a0, a2 = (1 - al) / a0;
+    std::vector<float> y(x.size());
+    double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        const double v = x[i], o = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1, x1 = v, y2 = y1, y1 = o;
+        y[i] = static_cast<float>(o);
+    }
+    return y;
+}
+
+double nearestHz(const PitchTrack& tr, int64_t p, double reachSec)
+{
+    if (tr.frames.empty())
+        return 0;
+    const int64_t i0 = std::clamp<int64_t>((p - tr.frames.front().samplePos) / tr.hop, 0, static_cast<int64_t>(tr.frames.size()) - 1);
+    const int64_t maxK = static_cast<int64_t>(reachSec * tr.sampleRate) / tr.hop + 1;
+    for (int64_t k = 0; k <= maxK; ++k)
+        for (int64_t s : {i0 - k, i0 + k})
+            if (s >= 0 && s < static_cast<int64_t>(tr.frames.size()) && tr.frames[static_cast<size_t>(s)].voiced)
+                return tr.frames[static_cast<size_t>(s)].hz;
+    return 0;
+}
+
+FrameFeatures frameFeatures(const std::vector<float>& x, double sr, const PitchTrack& tr)
+{
+    FrameFeatures F;
+    const auto lp = biquad(x, sr, 3000, false), hp = biquad(x, sr, 3000, true);
+    const auto n = static_cast<int64_t>(x.size());
+    const int64_t hop = tr.hop, nf = n / hop, w10 = static_cast<int64_t>(0.010 * sr);
+    for (int64_t f = 0; f < nf; ++f)
+    {
+        const int64_t c = f * hop;
+        double e = 0, h = 0;
+        for (int64_t t = std::max<int64_t>(0, c - w10 / 2); t < std::min(n, c + w10 / 2); ++t)
+            e += static_cast<double>(x[static_cast<size_t>(t)]) * x[static_cast<size_t>(t)],
+                h += static_cast<double>(hp[static_cast<size_t>(t)]) * hp[static_cast<size_t>(t)];
+        F.db.push_back(10 * std::log10(e / static_cast<double>(w10) + 1e-20));
+        F.hf.push_back(e > 1e-20 ? h / e : 0);
+        const double hz = nearestHz(tr, c, 0.150);
+        double r = 0;
+        if (hz > 0)
+        {
+            const double P = sr / hz;
+            const auto win = static_cast<int64_t>(std::ceil(std::max(0.015 * sr, 2.5 * P)));
+            const int64_t w0 = c - win / 2, w1 = c + win / 2;
+            const auto lo = static_cast<int64_t>(std::floor(0.85 * P)), hi = static_cast<int64_t>(std::ceil(1.15 * P));
+            if (w0 >= 0 && w1 + hi < n)
+            {
+                const auto sums = [&](int64_t lag, int64_t i0, int64_t i1, double& xy, double& xx, double& yy) {
+                    xy = xx = yy = 0;
+                    for (int64_t i = i0; i < i1; ++i)
+                    {
+                        const double a = lp[static_cast<size_t>(i)], b = lp[static_cast<size_t>(i + lag)];
+                        xy += a * b, xx += a * a, yy += b * b;
+                    }
+                };
+                double xy, xx, yy, best = -2;
+                int64_t bl = lo;
+                for (int64_t L = lo; L <= hi; ++L)
+                {
+                    sums(L, w0, w1 - L, xy, xx, yy);
+                    const double q = xx * yy > 0 ? xy / std::sqrt(xx * yy) : 0;
+                    if (q > best)
+                        best = q, bl = L;
+                }
+                const int64_t usable = (w1 - bl) - w0;
+                const int64_t chunks = std::max<int64_t>(1, std::lround(2.0 * (static_cast<double>(w1 - w0) / P - 1.0)));
+                const int64_t jl = std::max<int64_t>(1, static_cast<int64_t>(0.04 * P));
+                double pxy = 0, pxx = 0, pyy = 0;
+                for (int64_t k = 0; k < chunks; ++k)
+                {
+                    const int64_t i0 = w0 + usable * k / chunks, i1 = w0 + usable * (k + 1) / chunks;
+                    double bq = -2, bxy = 0, bxx = 0, byy = 0;
+                    for (int64_t L = bl - jl; L <= bl + jl; ++L)
+                    {
+                        sums(L, i0, i1, xy, xx, yy);
+                        const double q = xx * yy > 0 ? xy / std::sqrt(xx * yy) : 0;
+                        if (q > bq)
+                            bq = q, bxy = xy, bxx = xx, byy = yy;
+                    }
+                    pxy += bxy, pxx += bxx, pyy += byy;
+                }
+                r = pxx * pyy > 0 ? std::max(0.0, pxy / std::sqrt(pxx * pyy)) : 0;
+            }
+        }
+        F.per.push_back(r);
+    }
+    return F;
+}
+
+struct FastPins
+{
+    double maxPeriodicRigidSec; ///< periodic voice in Unvoiced/Breath segments next to shiftable ones
+    double maxSwitchesPerSec;   ///< shiftable<->rigid switches per second (whole excerpt)
+    int maxFastGapMarks;        ///< interpolated (missed-mark) virtual marks inside the fast passages
+    std::vector<double> passages; ///< fastest-delivery passage starts (s), 2.5 s each (tools/spike/fastpass)
+};
+} // namespace
+
+TEST_CASE("corpus_fast_delivery", "[corpus]")
+{
+    const auto corpus = readRealVoiceCorpus(std::string(HVDA_TESTS_SOURCE_DIR) + "/corpus.local.json");
+    if (corpus.empty())
+        SKIP("tests/corpus.local.json absent (internal corpus not available)");
+    // Task 6.7 pins (30 s excerpts, as the listening previews; measured, small margin). Fast passages:
+    // the three 2.5 s windows with the most shiftable-run onsets per second on the v2 analysis
+    // (hvda_fastpass, diag_v3). v2 (c3e3a11) measured here: periodic voice left rigid next to shifted
+    // voice 2.50 / 1.90 / 3.68 / 2.23 s, switches 4.43 / 4.10 / 3.63 / 2.73 per s, fast-passage gap
+    // marks 0 / 0 / 14 / 2 (p01 / p02 / p04 / p05). Task 6.7: 0.99 / 0.99 / 1.42 / 1.03 s, 3.30 / 3.17 /
+    // 1.97 / 2.00 per s, 0 / 0 / 10 / 3. The rest of the periodic-rigid time is partly periodic
+    // frames inside consonant clusters and phrase-end segments (see the task 6.7 report). Gap marks:
+    // none on the rap takes; p04's are a -42 dBFS tail where the tracker locks onto the 5th harmonic,
+    // p05's isolated missed marks on sung ~880 Hz notes (bridged by the engine) — pinned, not zero.
+    const std::map<std::string, FastPins> pins = {
+        {"p01", {1.10, 3.4, 0, {12.75, 15.25, 20.75}}},
+        {"p02", {1.10, 3.3, 0, {12.75, 15.75, 26.25}}},
+        {"p04", {1.55, 2.1, 10, {9.00, 18.75, 26.50}}},
+        {"p05", {1.15, 2.1, 3, {1.75, 7.75, 11.25}}},
+    };
+    int evaluated = 0;
+    for (const auto& [id, path] : corpus)
+    {
+        const auto pin = pins.find(id);
+        if (pin == pins.end())
+            continue;
+        ++evaluated;
+        CAPTURE(id);
+        const Excerpt ex = loadExcerpt(path, 30.0);
+        const double sr = ex.in.sampleRate;
+        const size_t len = ex.mono.size();
+        const double dur = static_cast<double>(len) / sr;
+        const PitchTrack track = trackPitch(ex.mono.data(), len, sr);
+        const auto segs = classifySegments(ex.mono.data(), len, sr, track);
+        const PitchMarks marks = findPitchMarks(ex.mono.data(), len, sr, track, segs);
+        const FrameFeatures F = frameFeatures(ex.mono, sr, track);
+        const auto isShift = [](SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; };
+
+        double periodicRigid = 0.0;
+        for (size_t i = 0; i < segs.size(); ++i)
+        {
+            const auto& sg = segs[i];
+            if (sg.cls != SegmentClass::Unvoiced && sg.cls != SegmentClass::Breath)
+                continue;
+            if (!((i > 0 && isShift(segs[i - 1].cls)) || (i + 1 < segs.size() && isShift(segs[i + 1].cls))))
+                continue;
+            for (int64_t f = (sg.start + track.hop - 1) / track.hop; f * track.hop < sg.end && f < static_cast<int64_t>(F.per.size()); ++f)
+            {
+                const auto fi = static_cast<size_t>(f);
+                if (F.per[fi] >= 0.6 && F.hf[fi] < 0.25 && F.db[fi] > -40.0)
+                    periodicRigid += static_cast<double>(track.hop) / sr;
+            }
+        }
+        int switches = 0;
+        for (size_t i = 1; i < segs.size(); ++i)
+            switches += isShift(segs[i].cls) != isShift(segs[i - 1].cls);
+        const double switchRate = switches / dur;
+
+        GrainEngine engine(sr);
+        GrainEngineDebugStats stats;
+        GrainEngineDebugOptions dbg;
+        dbg.stats = &stats;
+        engine.setDebugOptions(dbg);
+        PitchMap pm;
+        pm.cents = {{0, 200.0f}};
+        TimeMap tm;
+        AudioBuffer out;
+        engine.process(ex.in, marks, segs, pm, tm, out, 0, engine.outputLength(ex.in, segs, pm, tm));
+        int fastGapMarks = 0;
+        for (double t0 : pin->second.passages)
+        {
+            const auto a = static_cast<int64_t>(t0 * sr), b = static_cast<int64_t>((t0 + 2.5) * sr);
+            for (double g : stats.gapMarkPos)
+                fastGapMarks += g >= static_cast<double>(a) && g < static_cast<double>(b);
+        }
+        std::printf("METRIC corpus_fast %s periodicRigid %.3f s switches %.2f /s fastGapMarks %d\n", id.c_str(), periodicRigid, switchRate,
+                    fastGapMarks);
+        CAPTURE(periodicRigid, switchRate, fastGapMarks);
+        CHECK(periodicRigid <= pin->second.maxPeriodicRigidSec);
+        CHECK(switchRate <= pin->second.maxSwitchesPerSec);
+        CHECK(fastGapMarks <= pin->second.maxFastGapMarks);
+    }
+    if (evaluated == 0)
+        FAIL("tests/corpus.local.json lists none of the pinned ids (p01, p02, p04, p05): nothing was evaluated");
 }

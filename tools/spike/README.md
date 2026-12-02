@@ -14,3 +14,18 @@ Early listening render: runs real vocal stems through analysis + the TD-PSOLA en
 - Output in `tools/spike/out/<out>/` (default `preview`; git-ignored, internal only): `pNN__orig.wav`, `pNN__<cents>c.wav`,
   `pNN__segments.txt` (start,end seconds and class), and `index.txt` (pNN to source path; local only).
 - Never commit audio. Client vocals are internal-only.
+
+## hvda_fastpass
+
+Fast-delivery diagnostics (task 6.7): finds the fastest-delivery passages of each preview excerpt
+(shiftable-run onsets per second, 2.5 s windows), reports per passage the segments, shifted<->rigid
+switches, rigid gaps with their periodicity / high-band fraction / level / tracker voicing, marks and
+level-match gains, and renders isolation variants (engine debug options or segment relabels) whole and
+cut to each passage, plus the matching cut of `preview_v2` as `v2ref` when present.
+
+    build/tools/spike/hvda_fastpass [--ids=p01,p02] [--cents=200] [--out=diag_v3] [--variants=base,grainCap]
+                                    [--passages=3] [--at=12.75,15.25] [--probe=t0,t1]
+
+- Reads `tools/spike/out/preview/pNN__orig.wav`; writes `fastpass.md` and WAVs under `tools/spike/out/<out>/`.
+- `--at` fixes the passage starts (seconds) instead of searching; `--probe` prints per-frame tracker /
+  periodicity data for [t0, t1] and renders nothing.
