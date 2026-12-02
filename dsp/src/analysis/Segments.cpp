@@ -171,6 +171,13 @@ constexpr double kBreathHystDb = 3.0;
 constexpr double kRefineRadiusSec = 0.030;
 /// ...fitting the two-level model over the search span plus this much context each side.
 constexpr double kFitPadSec = 0.020;
+/// Refinement fit (task 6.8 fix round 1): a release burst (a high-band run of at most kBurstMaxSec that
+/// rises at least kBurstOnsetDb out of the block before it, a stop closure) inside the consonant's
+/// fit span but before the search span is a third level. Left in, its high-band edge dominated the
+/// two-level fit and the split hugged the search limit, ~9 ms into the aspiration; the fit then runs
+/// on the material after the burst only.
+constexpr double kBurstMaxSec = 0.025;
+constexpr double kBurstOnsetDb = 10.0;
 /// After refinement, aperiodic segments grow this far into shiftable neighbours: one micro-block, the
 /// refinement's resolution, so no consonant edge is left inside a shifted segment.
 constexpr double kConsonantGuardSec = 0.001;
@@ -1294,14 +1301,39 @@ private:
             const double du = su[c] - su[a], dv = sv[c] - sv[a];
             return (s2[c] - s2[a]) - (du * du + dv * dv) / nq;
         };
+        // A release burst inside the consonant's fit span but outside the search span is a third level
+        // (task 6.8 fix round 1): fit only the material between it and the voice.
+        const auto blockPos = [&](size_t q) { return microStart(kLo_ + m0 + static_cast<int64_t>(q)); };
+        size_t qa = 0, qb = M;
+        if (aperiodic(L.cls) && shiftable(R.cls))
+        {
+            size_t last = M;
+            for (size_t q = 0; q < M && blockPos(q) < lo; ++q)
+                if (v[q] * kFitHfScale >= kPulseMaxHf)
+                    last = q;
+            if (last < M)
+            {
+                // a burst: a short high-band run that starts abruptly out of a closure
+                size_t first = last;
+                while (first > 0 && v[first - 1] * kFitHfScale >= kPulseMaxHf)
+                    --first;
+                const auto maxRun = static_cast<size_t>(std::lround(kBurstMaxSec * sr_ / (static_cast<double>(hop_) / kMicroPerHop)));
+                // level of the 3 ms before the run (raw blocks, may lie before the fit window) vs the run
+                const int64_t k = m0 + static_cast<int64_t>(first);
+                if (last - first + 1 <= maxRun && levelDb(k - 4, k - 1) <= levelDb(k, m0 + static_cast<int64_t>(last) + 1) - kBurstOnsetDb)
+                    qa = last + 1;
+            }
+        }
+        if (qb < qa + 3)
+            return;
         double best = -1.0;
         int64_t bestPos = b;
-        for (size_t q = 1; q < M; ++q) // split before micro-block m0 + q
+        for (size_t q = qa + 1; q < qb; ++q) // split before micro-block m0 + q
         {
-            const int64_t pos = microStart(kLo_ + m0 + static_cast<int64_t>(q));
+            const int64_t pos = blockPos(q);
             if (pos < lo || pos > hi)
                 continue;
-            const double c = sse(0, q) + sse(q, M);
+            const double c = sse(qa, q) + sse(q, qb);
             if (best < 0.0 || c < best)
             {
                 best = c;

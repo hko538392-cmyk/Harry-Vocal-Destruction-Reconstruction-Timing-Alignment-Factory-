@@ -831,12 +831,17 @@ TEST_CASE("segments_short_inserts_guard_fast", "[segments]")
     // round 1; zero tolerance since task 6.8, design #1):
     // (a) a 40 ms white breath at -45 dBFS: no Voiced/Creak in its interior (5 / 10 ms margins);
     // (b) a voiceless stop: 30 ms closure, 12 ms release burst (> 2 kHz, peak 0.1 and a loud 0.3),
-    // 20 ms formant aspiration at -30 dBFS: no Voiced/Creak in the release burst (the silent closure may
-    // be merged). Grid of segments_fast_delivery_guards with three seeds (54 cases; 108 stops). Before
-    // task 6.8 the fry tests took closure + burst for creak: the closure (bridged into activity) pulls
-    // the run median to ~0, and the burst plus the neighbouring vowels' edge pulses read as a 20-60 Hz
-    // pulse train (7 of 36 at peak 0.1 via the fallback, the loud burst also via the strict test).
-    int breathFails = 0, stopFails = 0;
+    // 20 ms formant aspiration at -30 dBFS: no Voiced/Creak in the release burst (152-162 ms) nor in the
+    // aspiration interior (167-177 ms); the silent closure may be merged. Grid of
+    // segments_fast_delivery_guards with three seeds (54 cases; 108 stops). Before task 6.8 the fry tests
+    // took closure + burst for creak: the closure (bridged into activity) pulls the run median to ~0, and
+    // the burst plus the neighbouring vowels' edge pulses read as a 20-60 Hz pulse train (7 of 36 at peak
+    // 0.1 via the fallback, the loud burst also via the strict test). Until task 6.8 fix round 1 the
+    // aspiration interior was voiced in 108 of 108: refinement fitted the vowel boundary across the
+    // burst, whose high-band step dominated the fit and put the boundary at the burst; the fit now
+    // starts after a detected release burst (see refineBoundary). The short formant "h" residues
+    // (segments_short_h_guard) remain parked at their base levels.
+    int breathFails = 0, stopFails = 0, aspFails = 0;
     const auto shiftableCls = [](SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; };
     for (double sr : kRates)
         for (double f0 : {110.0, 150.0, 220.0})
@@ -862,10 +867,14 @@ TEST_CASE("segments_short_inserts_guard_fast", "[segments]")
                         const auto segs = run(stop);
                         const bool ok = allIn(segs, sr, 0.152, 0.162, [&](SegmentClass c) { return !shiftableCls(c); });
                         stopFails += ok ? 0 : 1;
+                        const bool aspOk = allIn(segs, sr, 0.167, 0.177, [&](SegmentClass c) { return !shiftableCls(c); });
+                        aspFails += aspOk ? 0 : 1;
                         CAPTURE(burstPeak, describe(segs, sr));
                         CHECK(ok);
+                        CHECK(aspOk);
                     }
                 }
     metric("short_inserts breathFails (of 54)", 0.0, breathFails);
     metric("short_inserts stopFails (of 108)", 0.0, stopFails);
+    metric("short_inserts aspirationFails (of 108)", 0.0, aspFails);
 }
