@@ -237,6 +237,71 @@ double rmsRipple(const std::vector<float>& y, double sr, double win)
 
 bool shiftable(SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; }
 
+/// Mean pulse rate (Hz) of an impulse-like signal in [from, to) samples: local maxima of |y| that are
+/// the largest within +/- 5 ms and >= 40% of the span maximum; (last - first) / (count - 1).
+double pulseRateHz(const std::vector<float>& y, double sr, int64_t from, int64_t to)
+{
+    const auto r = static_cast<int64_t>(0.005 * sr);
+    float mx = 0.f;
+    for (int64_t i = from; i < to; ++i)
+        mx = std::max(mx, std::abs(y[static_cast<size_t>(i)]));
+    std::vector<int64_t> pk;
+    for (int64_t i = from + r; i < to - r; ++i)
+    {
+        const float v = std::abs(y[static_cast<size_t>(i)]);
+        if (v < 0.4f * mx)
+            continue;
+        bool best = true;
+        for (int64_t j = i - r; j <= i + r && best; ++j)
+            best = std::abs(y[static_cast<size_t>(j)]) < v || (j >= i && std::abs(y[static_cast<size_t>(j)]) <= v);
+        if (best)
+            pk.push_back(i);
+    }
+    if (pk.size() < 3)
+        return 0.0;
+    return sr * static_cast<double>(pk.size() - 1) / static_cast<double>(pk.back() - pk.front());
+}
+
+/// Steady RMS of y over [from, to) seconds.
+double rmsOver(const std::vector<float>& y, double sr, double from, double to)
+{
+    double e = 0.0;
+    const auto a = static_cast<size_t>(from * sr), b = static_cast<size_t>(to * sr);
+    for (size_t i = a; i < b; ++i)
+        e += static_cast<double>(y[i]) * y[i];
+    return std::sqrt(e / static_cast<double>(b - a));
+}
+
+/// > 2 kHz energy of the loudest 2 ms window covering [pos - 6, pos + 6) ms.
+double boundaryHfEnergy(const std::vector<double>& hf, double sr, int64_t pos)
+{
+    const auto ms = [&](double m) { return static_cast<int64_t>(std::llround(m * sr / 1000.0)); };
+    const int64_t w = ms(2.0), hop = std::max<int64_t>(1, ms(0.5));
+    double best = 0.0;
+    for (int64_t s = pos - ms(6.0); s + w <= pos + ms(6.0); s += hop)
+    {
+        double e = 0.0;
+        for (int64_t i = s; i < s + w; ++i)
+            e += hf[static_cast<size_t>(i)] * hf[static_cast<size_t>(i)];
+        best = std::max(best, e);
+    }
+    return best;
+}
+
+/// The brief's literal reading: the loudest 2 ms > 2 kHz window covering [pos - 6, pos + 6) ms over the
+/// mean 2 ms energy of the surrounding 20 ms ([pos - 16, pos - 6) and [pos + 6, pos + 16) ms), in dB.
+double clickMeanRefDb(const std::vector<double>& hf, double sr, int64_t pos)
+{
+    const auto ms = [&](double m) { return static_cast<int64_t>(std::llround(m * sr / 1000.0)); };
+    double e = 0.0;
+    for (int64_t i = pos - ms(16.0); i < pos - ms(6.0); ++i)
+        e += hf[static_cast<size_t>(i)] * hf[static_cast<size_t>(i)];
+    for (int64_t i = pos + ms(6.0); i < pos + ms(16.0); ++i)
+        e += hf[static_cast<size_t>(i)] * hf[static_cast<size_t>(i)];
+    const double meanPer2ms = e / 10.0; // 20 ms of samples = ten 2 ms windows
+    return 10.0 * std::log10((boundaryHfEnergy(hf, sr, pos) + 1e-14) / (meanPer2ms + 1e-14));
+}
+
 /// A rigid segment minus the 5 ms crossfade zones the engine places inside it next to shiftable
 /// neighbours (the brief's "minus crossfades").
 std::pair<int64_t, int64_t> rigidCore(const std::vector<Segment>& segs, size_t i, double sr)
@@ -692,7 +757,12 @@ TEST_CASE("grain_isolated_creak_rule: isolated creak follows the nearest voiced 
             const bool same = bitIdentical(out.data[0], static_cast<size_t>(c0), in.data[0], static_cast<size_t>(c0),
                                            static_cast<size_t>(c1 - c0));
             if (gapSec < 0.3)
-                CHECK_FALSE(same); // within 300 ms: shifted with the vowel's +500 c
+            {
+                CHECK_FALSE(same); // within 300 ms: shifted with the vowel's +500 c...
+                const double c = cents(pulseRateHz(out.data[0], sr, c0 + at(0.03), c1 - at(0.03)), 45.0);
+                metric("isolated_creak_shift_cents (target 500)", sr, c);
+                CHECK(std::abs(c - 500.0) <= 10.0); // ...and its pulse rate really moved by +500 c
+            }
             else
                 CHECK(same); // beyond 300 ms: left alone
         }
@@ -715,5 +785,148 @@ TEST_CASE("grain_no_marks_fallback: a shiftable region without marks is time-str
             finite = finite && std::isfinite(v) && std::abs(v) < 2.f;
         CHECK(finite);
         CHECK(std::abs(cents(medianHz(out, 0.42, 0.62), 220.0)) <= 5.0);
+    }
+}
+
+TEST_CASE("grain_level_preserved: steady voiced RMS within 0.5 dB of the input at every semitone", "[engine]")
+{
+    for (double sr : kRates)
+    {
+        for (double f0 : {200.0, 220.0})
+        {
+            const auto in = padded(sig::vowel(f0, kFormants, 0.8, sr));
+            const auto a = analyse(in);
+            const double ref = rmsOver(in.data[0], sr, kPad + 0.1, kPad + 0.7);
+            double worst = 0.0;
+            for (int st = -12; st <= 12; ++st)
+            {
+                const auto out = render(in, a, constCents(100.f * static_cast<float>(st)), {});
+                const double d = 20.0 * std::log10(rmsOver(out.data[0], sr, kPad + 0.1, kPad + 0.7) / ref);
+                metric("level_db f0=" + std::to_string(static_cast<int>(f0)) + " st=" + std::to_string(st), sr, d);
+                worst = std::max(worst, std::abs(d));
+                CHECK(std::abs(d) <= 0.5);
+            }
+            metric("level_worst_abs_db f0=" + std::to_string(static_cast<int>(f0)), sr, worst);
+        }
+        // Combined with a 1.25x stretch (unpadded vowel: the whole output is the stretched vowel).
+        const auto in = sig::vowel(220.0, kFormants, 0.8, sr);
+        const auto a = analyse(in);
+        const auto n = static_cast<int64_t>(in.frames());
+        const auto out = render(in, a, constCents(500.f), stretch(n, 1.25));
+        const double d = 20.0 * std::log10(rmsOver(out.data[0], sr, 0.15, 0.85) / rmsOver(in.data[0], sr, 0.1, 0.7));
+        metric("level_db stretch1.25 st=5", sr, d);
+        CHECK(std::abs(d) <= 0.5);
+    }
+}
+
+TEST_CASE("grain_bypass_keeps_timemap_offsets: a zero-pitch segment still follows a changing TimeMap", "[engine]")
+{
+    for (double sr : kRates)
+    {
+        const auto in = sig::concat({sig::silence(0.3, sr), sig::vowel(220.0, kFormants, 0.5, sr), sig::silence(0.3, sr)});
+        const auto a = analyse(in);
+        const auto n = static_cast<int64_t>(in.frames());
+        size_t vi = 0;
+        for (size_t i = 0; i < a.segs.size(); ++i)
+            if (a.segs[i].cls == SegmentClass::Voiced)
+                vi = i;
+        REQUIRE(a.segs[vi].cls == SegmentClass::Voiced);
+        REQUIRE(vi + 1 < a.segs.size());
+        const int64_t s1 = a.segs[vi].start, s2 = a.segs[vi].end, D = static_cast<int64_t>(0.05 * sr);
+        const TimeMap tm{{{0, 0}, {s1 / 2, s1 / 2}, {s1, s1 + D}, {n, n + D}}};
+        GrainEngine eng(sr);
+        AudioBuffer prev;
+        for (float c : {0.f, 1.f})
+        {
+            const PitchMap pm = c == 0.f ? PitchMap{} : constCents(c);
+            CHECK(eng.outputLength(in, a.segs, pm, tm) == tm.outAt(n));
+            const auto out = render(in, a, pm, tm);
+            // The trailing silence is rigid and lands at outAt(s2) (minus its crossfade zone).
+            const auto [t0, t1] = rigidCore(a.segs, vi + 1, sr);
+            const int64_t off = tm.outAt(s2) - s2;
+            CHECK(off == D);
+            CHECK(bitIdentical(out.data[0], static_cast<size_t>(t0 + off), in.data[0], static_cast<size_t>(t0), static_cast<size_t>(t1 - t0)));
+            // The voiced segment ends where the TimeMap puts its end: its energy is gone by then and
+            // present just before (same timing at 0 c and +1 c).
+            CHECK(rmsOver(out.data[0], sr, static_cast<double>(s2 + D - static_cast<int64_t>(0.03 * sr)) / sr,
+                          static_cast<double>(s2 + D - static_cast<int64_t>(0.01 * sr)) / sr) > 0.05);
+            if (c != 0.f)
+                CHECK(prev.frames() == out.frames());
+            prev = out;
+        }
+    }
+}
+
+TEST_CASE("grain_attached_creak_follows_note: creak next to a voiced note takes the note's shift", "[engine]")
+{
+    // Hand-built analysis: Silence | Voiced vowel | Creak (45 Hz pulses) | Silence, with a note-bounded
+    // PitchMap: +300 c over the vowel, back to 0 right after it. The attached creak must move with the
+    // note (+300 c), not read the map's 0 at its own time.
+    for (double sr : kRates)
+    {
+        const auto vow = sig::vowel(150.0, kFormants, 0.4, sr);
+        const auto creak = sig::pulses(45.0, 0.6, sr, {1.0});
+        const auto in = sig::concat({sig::silence(0.3, sr), vow, creak, sig::silence(0.3, sr)});
+        const auto at = [&](double sec) { return static_cast<int64_t>(std::llround(sec * sr)); };
+        const int64_t v0 = at(0.3), v1 = v0 + static_cast<int64_t>(vow.frames()), c1 = v1 + static_cast<int64_t>(creak.frames());
+        Analysis a;
+        a.segs = {{0, v0, SegmentClass::Silence, 1.f},
+                  {v0, v1, SegmentClass::Voiced, 1.f},
+                  {v1, c1, SegmentClass::Creak, 1.f},
+                  {c1, static_cast<int64_t>(in.frames()), SegmentClass::Silence, 1.f}};
+        for (double p : sig::vowelPulsePositions(150.0, 0.4, sr))
+            a.pm.marks.push_back(v0 + static_cast<int64_t>(std::llround(p)));
+        for (double p : sig::pulsesPulsePositions(45.0, 0.6, sr))
+            if (v1 + static_cast<int64_t>(std::llround(p)) > a.pm.marks.back())
+                a.pm.marks.push_back(v1 + static_cast<int64_t>(std::llround(p)));
+        const PitchMap pm{{{v0 - 1, 0.f}, {v0, 300.f}, {v1 - 1, 300.f}, {v1, 0.f}}};
+        const auto out = render(in, a, pm, {});
+        const double c = cents(pulseRateHz(out.data[0], sr, v1 + at(0.05), c1 - at(0.05)), 45.0);
+        metric("attached_creak_shift_cents (target 300)", sr, c);
+        CHECK(std::abs(c - 300.0) <= 10.0);
+    }
+}
+
+TEST_CASE("grain_no_clicks_vs_ideal: boundary HF energy matches an ideal-shift reference", "[engine]")
+{
+    // The ideal reference is basicSequence rebuilt with the vowels synthesised at the shifted pitch
+    // (scaled to the render's vowel level). At every boundary the loudest 2 ms > 2 kHz window around
+    // the join must be within +3 dB of the reference's. At vowel<->silence joins the brief's literal
+    // windowed-mean criterion (vs the mean of the surrounding 20 ms) is also checked: it must hold
+    // whenever the ideal reference itself meets it, else be no worse than the reference + 3 dB.
+    for (double sr : kRates)
+    {
+        const auto in = sig::basicSequence(sr);
+        const auto a = analyse(in);
+        for (float c : {-700.f, -300.f, 300.f, 700.f})
+        {
+            const double f = 220.0 * std::pow(2.0, c / 1200.0);
+            auto ideal = sig::concat({sig::silence(0.3, sr), sig::vowel(f, kFormants, 0.5, sr), sig::noiseBurst(0.15, sr, 0.3, 1u, 4000.0),
+                                      sig::vowel(f, kFormants, 0.5, sr), sig::silence(0.3, sr)});
+            const auto out = render(in, a, constCents(c), {});
+            const double g = rmsOver(out.data[0], sr, 0.4, 0.7) / rmsOver(ideal.data[0], sr, 0.4, 0.7);
+            for (size_t i = 0; i < ideal.frames(); ++i)
+                if (i < static_cast<size_t>(0.8 * sr) || i >= static_cast<size_t>(0.95 * sr)) // vowels and silence only
+                    ideal.data[0][i] = static_cast<float>(ideal.data[0][i] * g);
+            const auto ho = highpass(out.data[0], sr, 2000.0), hr = highpass(ideal.data[0], sr, 2000.0);
+            double worstRel = -1e9, worstMean = -1e9, worstMeanRef = -1e9;
+            for (size_t i = 1; i < a.segs.size(); ++i)
+            {
+                const int64_t b = a.segs[i].start;
+                worstRel = std::max(worstRel, 10.0 * std::log10((boundaryHfEnergy(ho, sr, b) + 1e-14) / (boundaryHfEnergy(hr, sr, b) + 1e-14)));
+                const bool silenceJoin = a.segs[i].cls == SegmentClass::Silence || a.segs[i - 1].cls == SegmentClass::Silence;
+                if (!silenceJoin)
+                    continue;
+                const double mo = clickMeanRefDb(ho, sr, b), mr = clickMeanRefDb(hr, sr, b);
+                worstMean = std::max(worstMean, mo);
+                worstMeanRef = std::max(worstMeanRef, mr);
+                CHECK(mo <= std::max(3.0, mr + 3.0));
+            }
+            const std::string tag = " cents=" + std::to_string(static_cast<int>(c));
+            metric("click_vs_ideal_db" + tag, sr, worstRel);
+            metric("click_meanref_silence_db" + tag, sr, worstMean);
+            metric("click_meanref_silence_ideal_db" + tag, sr, worstMeanRef);
+            CHECK(worstRel <= 3.0);
+        }
     }
 }
