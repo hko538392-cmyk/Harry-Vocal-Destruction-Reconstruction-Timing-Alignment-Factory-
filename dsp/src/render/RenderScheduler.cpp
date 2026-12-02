@@ -38,23 +38,54 @@ RenderScheduler::~RenderScheduler()
     cache_.reclaim();
 }
 
+/// Builds a job and its pending mark; does not touch jobs_ (so a throw leaves no scheduler state behind).
 std::shared_ptr<RenderScheduler::Job> RenderScheduler::makeJobLocked(const RenderRegion& r)
 {
     auto j = std::make_shared<Job>();
     j->region = r;
-    j->seq = seq_++;
+    j->seq = 0; // assigned on commit
     j->pendingId = cache_.beginPending(r.start, r.end);
-    jobs_.push_back(j);
     return j;
 }
 
+void RenderScheduler::clearFailedLocked(int64_t a, int64_t b)
+{
+    std::vector<Span> keep;
+    keep.reserve(failedSpans_.size() + 1);
+    for (const Span& f : failedSpans_)
+    {
+        if (!overlaps(f.a, f.b, a, b))
+        {
+            keep.push_back(f);
+            continue;
+        }
+        if (f.a < a)
+            keep.push_back({f.a, a});
+        if (f.b > b)
+            keep.push_back({b, f.b});
+    }
+    failedSpans_.swap(keep);
+}
+
+bool RenderScheduler::failedOverlapsLocked(int64_t a, int64_t b) const
+{
+    return std::any_of(failedSpans_.begin(), failedSpans_.end(), [&](const Span& f) { return overlaps(f.a, f.b, a, b); });
+}
+
 /// Flags a job stale and ends its pending mark (idempotent). Queued jobs are removed by the caller.
-void RenderScheduler::dropStaleLocked(const std::shared_ptr<Job>& j)
+void RenderScheduler::dropStaleLocked(const std::shared_ptr<Job>& j) noexcept
 {
     if (j->stale)
         return;
     j->stale = true;
-    cache_.endPending(j->pendingId);
+    try
+    {
+        cache_.endPending(j->pendingId);
+    }
+    catch (...)
+    {
+        // Out of memory: the span stays marked pending (conservative) rather than corrupting state.
+    }
 }
 
 void RenderScheduler::invalidate(RenderRegion region)
@@ -114,16 +145,36 @@ void RenderScheduler::invalidate(RenderRegion region)
         }
     }
 
-    // New pending marks first, then the old ones end: the span never reads as idle in between.
-    for (const Range& r : fresh)
+    // Build every new job first (the only steps that can throw), then commit; on a throw the pending
+    // marks begun so far are ended and the scheduler is unchanged. New marks begin before the old ones
+    // end: the span never reads as idle in between.
+    std::vector<std::shared_ptr<Job>> created;
+    created.reserve(fresh.size() + leftovers.size());
+    jobs_.reserve(jobs_.size() + fresh.size() + leftovers.size());
+    try
     {
-        RenderRegion nr = region;
-        nr.start = r.a;
-        nr.end = r.b;
-        makeJobLocked(nr);
+        for (const Range& r : fresh)
+        {
+            RenderRegion nr = region;
+            nr.start = r.a;
+            nr.end = r.b;
+            created.push_back(makeJobLocked(nr));
+        }
+        for (const RenderRegion& l : leftovers)
+            created.push_back(makeJobLocked(l));
     }
-    for (const RenderRegion& l : leftovers)
-        makeJobLocked(l);
+    catch (...)
+    {
+        for (const auto& j : created)
+            dropStaleLocked(j);
+        throw;
+    }
+    for (const auto& j : created) // noexcept from here (capacity reserved)
+    {
+        j->seq = seq_++;
+        jobs_.push_back(j);
+    }
+    clearFailedLocked(region.start, region.end);
     for (const auto& j : superseded)
     {
         dropStaleLocked(j);
@@ -147,11 +198,12 @@ void RenderScheduler::setPriorityWindow(int64_t start, int64_t end)
 bool RenderScheduler::waitFor(int64_t s, int64_t e, std::chrono::milliseconds timeout)
 {
     std::unique_lock<std::mutex> lk(mu_);
-    return doneCv_.wait_for(lk, timeout, [&] {
+    const bool idle = doneCv_.wait_for(lk, timeout, [&] {
         return std::none_of(jobs_.begin(), jobs_.end(), [&](const std::shared_ptr<Job>& j) {
             return !j->stale && overlaps(j->region.start, j->region.end, s, e);
         });
     });
+    return idle && !failedOverlapsLocked(s, e);
 }
 
 void RenderScheduler::cancelAll()
@@ -160,6 +212,7 @@ void RenderScheduler::cancelAll()
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& j : jobs_)
             dropStaleLocked(j);
+        failedSpans_.clear();
         jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(), [](const std::shared_ptr<Job>& j) { return !j->running; }),
                     jobs_.end());
     }
@@ -211,6 +264,7 @@ void RenderScheduler::workerLoop()
         const RenderRegion region = job->region;
         lk.unlock();
 
+        // Nothing may escape this thread: render, then publish, both guarded.
         AudioBuffer out;
         bool ok = false;
         try
@@ -223,14 +277,43 @@ void RenderScheduler::workerLoop()
         }
 
         lk.lock();
-        if (ok && !job->stale && !stop_)
-            cache_.publish(region, std::move(out)); // under the lock: no invalidate can slip in between
-        dropStaleLocked(job);                       // ends the pending mark if still current
+        bool failed = false;
+        if (!job->stale && !stop_)
+        {
+            try
+            {
+                // Under the lock: no invalidate can slip in between the stale check and the publish.
+                failed = !(ok && cache_.publish(region, std::move(out)));
+            }
+            catch (...)
+            {
+                failed = true;
+            }
+            if (failed)
+            {
+                failed_.fetch_add(1);
+                try
+                {
+                    failedSpans_.push_back({region.start, region.end});
+                }
+                catch (...)
+                {
+                    // counter already records it
+                }
+            }
+        }
+        dropStaleLocked(job); // ends the pending mark if still current
         jobs_.erase(std::remove(jobs_.begin(), jobs_.end(), job), jobs_.end());
         doneCv_.notify_all();
         lk.unlock();
         out = AudioBuffer{};
-        cache_.reclaim();
+        try
+        {
+            cache_.reclaim();
+        }
+        catch (...)
+        {
+        }
         lk.lock();
     }
 }

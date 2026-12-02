@@ -22,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -543,9 +544,13 @@ TEST_CASE("render_priority_window_runs_first: setPriorityWindow reorders the que
     Gate gate;
     std::mutex m;
     std::vector<int64_t> order;
+    std::atomic<int> enteredBlocker{0};
     RenderFn fn = [&](const RenderRegion& r, AudioBuffer& out) {
         if (r.start == 50000)
+        {
+            enteredBlocker = 1;
             gate.wait(); // the blocker holds the single worker while the queue builds up
+        }
         {
             std::lock_guard<std::mutex> lk(m);
             order.push_back(r.start);
@@ -555,7 +560,7 @@ TEST_CASE("render_priority_window_runs_first: setPriorityWindow reorders the que
     {
         RenderScheduler sch(cache, 1, fn);
         sch.invalidate({"m", 50000, 51000, 1, 0});
-        std::this_thread::sleep_for(50ms);
+        REQUIRE(eventually([&] { return enteredBlocker.load() == 1; }));
         sch.invalidate({"m", 0, 1000, 1, 0});
         sch.invalidate({"m", 10000, 11000, 1, 0});
         sch.invalidate({"m", 20000, 21000, 1, 0});
@@ -602,4 +607,49 @@ TEST_CASE("render_read_no_alloc: read() / isPending() / renderedRev() never allo
     g_countAllocs = false;
     CHECK(g_allocCount.load() == 0);
     (void)sink;
+}
+
+TEST_CASE("render_fn_failure_is_contained: a throwing RenderFn never kills the process or the last good render", "[render]")
+{
+    const int64_t len = 20000;
+    RenderCache cache(constSource(len));
+    std::atomic<bool> fail{false}, badSize{false};
+    RenderFn fn = [&](const RenderRegion& r, AudioBuffer& out) {
+        if (fail)
+            throw std::runtime_error("render failed");
+        fillOut(r, out);
+        if (badSize)
+            out.data[0].pop_back(); // rejected by publish()
+    };
+    RenderScheduler sch(cache, 2, fn);
+    float buf[1000];
+    float* ch[1] = {buf};
+
+    sch.invalidate({"m", 1000, 2000, 1, 0});
+    REQUIRE(sch.waitFor(1000, 2000, kWait));
+    CHECK(sch.failedJobs() == 0);
+
+    fail = true;
+    sch.invalidate({"m", 1000, 2000, 2, 0});
+    CHECK_FALSE(sch.waitFor(1000, 2000, kWait)); // idle, but not a success
+    CHECK(sch.failedJobs() == 1);
+    CHECK_FALSE(cache.isPending(1000, 2000));
+    cache.read(1000, ch, 1, 1000); // last good keeps playing
+    CHECK(buf[0] == fillValue(1));
+    CHECK(cache.renderedRev(1000, 2000) == 1);
+    CHECK(sch.waitFor(5000, 6000, kWait)); // unrelated span unaffected
+
+    fail = false;
+    badSize = true;
+    sch.invalidate({"m", 1000, 2000, 3, 0});
+    CHECK_FALSE(sch.waitFor(1000, 2000, kWait)); // publish rejected the output
+    CHECK(sch.failedJobs() == 2);
+    CHECK(cache.renderedRev(1000, 2000) == 1);
+
+    badSize = false; // recovery
+    sch.invalidate({"m", 1000, 2000, 4, 0});
+    REQUIRE(sch.waitFor(1000, 2000, kWait));
+    cache.read(1000, ch, 1, 1000);
+    CHECK(buf[0] == fillValue(4));
+    CHECK(cache.renderedRev(1000, 2000) == 4);
 }
