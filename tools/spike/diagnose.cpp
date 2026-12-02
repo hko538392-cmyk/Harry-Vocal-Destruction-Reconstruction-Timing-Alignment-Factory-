@@ -167,6 +167,7 @@ struct VoiceMetrics
     double lagMs = NAN;      ///< envelope cross-correlation lag out vs in (alignment check)
     double jitter = NAN;     ///< median local period jitter of re-analysed marks (|dP| / P)
     double repeatFrac = NAN; ///< consecutive re-analysed periods with NCC > 0.99
+    double repeatGridFrac = NAN; ///< same on a tracker-f0 grid (independent of the pitch-mark picker)
     double ltasStd = NAN;    ///< voiced long-term spectrum out/in, 1/3-octave 200 Hz-8 kHz: std of the dB deviation
     double ltasMaxDip = NAN; ///< most negative band deviation (dB, mean removed)
     std::string ltasBands;   ///< per-band deviations
@@ -239,6 +240,8 @@ std::vector<double> logEnv(const std::vector<float>& y, double sr, int64_t& hop)
     }
     return e;
 }
+
+PitchMarks gridMarks(const Analysis& A, double sr);
 
 VoiceMetrics voiceMetrics(const std::vector<float>& in, const std::vector<float>& y, const Analysis& A, double sr,
                           double ratio, const std::vector<int64_t>& joins)
@@ -368,6 +371,16 @@ VoiceMetrics voiceMetrics(const std::vector<float>& in, const std::vector<float>
         size_t rep = 0;
         for (double v : c.nccBest) rep += v > 0.99;
         m.repeatFrac = c.nccBest.empty() ? NAN : double(rep) / double(c.nccBest.size());
+        // Picker-independent variant: the re-analysed output's tracker-f0 grid (anchored at each run
+        // start), so changing the mark picker does not move the yardstick.
+        Analysis B;
+        B.track = tr;
+        B.segs = sg;
+        const auto g = gridMarks(B, sr);
+        const auto cg = markConsistency(y, g.marks, sg, int64_t(sr / 60));
+        size_t repG = 0;
+        for (double v : cg.nccBest) repG += v > 0.99;
+        m.repeatGridFrac = cg.nccBest.empty() ? NAN : double(repG) / double(cg.nccBest.size());
     }
     return m;
 }
@@ -530,7 +543,7 @@ struct Variant
 {
     std::string tag, what;
     bool allVoiced = false, grid = false, noLevel = false;
-    double ws = 1.0;
+    double ws = 0.0; ///< grain half-length scale; 0 = production (2.5-period grains)
     bool signalsmith = false;
     bool pulseCentred = false;
     bool forceGlottal = false;
@@ -541,6 +554,7 @@ int main(int argc, char** argv)
 {
     std::vector<std::string> ids = {"p02", "p04", "p05", "p01"};
     double seconds = 20.0, offset = 0.0, cents = 200.0;
+    std::string outName = "diag";
     for (int i = 1; i < argc; ++i)
     {
         std::string a = argv[i];
@@ -555,9 +569,16 @@ int main(int argc, char** argv)
         else if (a.rfind("--seconds=", 0) == 0) seconds = std::stod(a.substr(10));
         else if (a.rfind("--offset=", 0) == 0) offset = std::stod(a.substr(9));
         else if (a.rfind("--cents=", 0) == 0) cents = std::stod(a.substr(8));
-        else { std::fprintf(stderr, "usage: hvda_diagnose [--ids=p02,p04] [--seconds=20] [--offset=0] [--cents=200]\n"); return 2; }
+        else if (a.rfind("--out=", 0) == 0) outName = a.substr(6);
+        else { std::fprintf(stderr, "usage: hvda_diagnose [--ids=p02,p04] [--seconds=20] [--offset=0] [--cents=200] [--out=diag]\n"); return 2; }
     }
-    const fs::path inDir = "tools/spike/out/preview", outDir = "tools/spike/out/diag";
+    // Output folder name under the git-ignored tools/spike/out/ (never anywhere else).
+    if (outName.empty() || outName.find('/') != std::string::npos || outName.find("..") != std::string::npos)
+    {
+        std::fprintf(stderr, "--out takes a plain folder name under tools/spike/out/\n");
+        return 2;
+    }
+    const fs::path inDir = "tools/spike/out/preview", outDir = fs::path("tools/spike/out") / outName;
     fs::create_directories(outDir);
     const double ratio = std::exp2(cents / 1200.0);
     char cl[16];
@@ -569,10 +590,11 @@ int main(int argc, char** argv)
         {"iso3_allvoiced", "rigid Unvoiced/Breath < 200 ms inside voiced runs relabelled Voiced (no internal joins)", true},
         {"iso4_gridmarks", "marks = tracker-f0 grid (no glottal picking)", false, true},
         {"iso5_3period", "grain windows 3 periods (half-lengths x1.5)", false, false, false, 1.5},
-        {"iso6_signalsmith", "Signalsmith stretch, formants kept", false, false, false, 1.0, true},
+        {"iso6_signalsmith", "Signalsmith stretch, formants kept", false, false, false, 0.0, true},
         {"iso7_combo", "2+3+4+5 together (best-case PSOLA here)", true, true, true, 1.5},
-        {"iso8_pulsecentred", "fallback-mode marks moved by the run's median offset to the HF pulse (grain centred near glottal closure)", false, false, false, 1.0, false, true},
-        {"iso9_forceglottal", "residual (glottal) marks in every run, no constant-phase fallback", false, false, false, 1.0, false, false, true},
+        {"iso8_pulsecentred", "fallback-mode marks moved by the run's median offset to the HF pulse (grain centred near glottal closure)", false, false, false, 0.0, false, true},
+        {"iso9_forceglottal", "residual (glottal) marks in every run, no constant-phase fallback", false, false, false, 0.0, false, false, true},
+        {"iso10_2period", "two-period grains (production before task 6.6)", false, false, false, 1.0},
     };
 
     std::string tagIds;
@@ -866,9 +888,9 @@ int main(int argc, char** argv)
         }
 
         // ---- isolation renders + per-render metrics ----
-        std::fprintf(md, "### Isolation renders (%s)\n\n| render | what it isolates | LTAS dev std / max dip dB | HF crest | HNR dB | HNR 2-6k dB | jitter | periods NCC>0.99 | env-mod dB | voiced level dB | level glitches /s | near join | lag ms |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n", cl);
+        std::fprintf(md, "### Isolation renders (%s)\n\n| render | what it isolates | LTAS dev std / max dip dB | HF crest | HNR dB | HNR 2-6k dB | jitter | periods NCC>0.99 | periods NCC>0.99 (grid) | env-mod dB | voiced level dB | level glitches /s | near join | lag ms |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n", cl);
         const auto vmIn = voiceMetrics(mono, mono, A, sr, 1.0, joins);
-        std::fprintf(md, "| orig | input | 0 | %.2f | %.2f | %.2f | %.4f | %.1f%% | %.2f | 0 | - | - | 0 |\n", vmIn.crestHf, vmIn.hnrMed, vmIn.hnrHfMed, vmIn.jitter, 100 * vmIn.repeatFrac, vmIn.envModDb);
+        std::fprintf(md, "| orig | input | 0 | %.2f | %.2f | %.2f | %.4f | %.1f%% | %.1f%% | %.2f | 0 | - | - | 0 |\n", vmIn.crestHf, vmIn.hnrMed, vmIn.hnrHfMed, vmIn.jitter, 100 * vmIn.repeatFrac, 100 * vmIn.repeatGridFrac, vmIn.envModDb);
         const auto segsAV = allVoicedSegments(A.segs, sr);
         std::string ltasLines;
         for (const auto& v : variants)
@@ -897,8 +919,8 @@ int main(int argc, char** argv)
             }
             const auto om = midOf(out);
             const auto vm = voiceMetrics(mono, om, A, sr, ratio, vj);
-            std::fprintf(md, "| %s | %s | %.2f / %.1f | %.2f | %.2f | %.2f | %.4f | %.1f%% | %.2f | %+.2f | %.2f | %.0f%% (joins %zu) | %.0f |\n", v.tag.c_str(), v.what.c_str(), vm.ltasStd, vm.ltasMaxDip, vm.crestHf, vm.hnrMed,
-                         vm.hnrHfMed, vm.jitter, 100 * vm.repeatFrac, vm.envModDb, vm.levelDb, vm.glitchRate, 100 * vm.glitchNearJoin, vj.size(), vm.lagMs);
+            std::fprintf(md, "| %s | %s | %.2f / %.1f | %.2f | %.2f | %.2f | %.4f | %.1f%% | %.1f%% | %.2f | %+.2f | %.2f | %.0f%% (joins %zu) | %.0f |\n", v.tag.c_str(), v.what.c_str(), vm.ltasStd, vm.ltasMaxDip, vm.crestHf, vm.hnrMed,
+                         vm.hnrHfMed, vm.jitter, 100 * vm.repeatFrac, 100 * vm.repeatGridFrac, vm.envModDb, vm.levelDb, vm.glitchRate, 100 * vm.glitchNearJoin, vj.size(), vm.lagMs);
             ltasLines += "- " + v.tag + ": " + vm.ltasBands + "\n";
             writeWav((outDir / (id + "__" + v.tag + "_" + cl + ".wav")).string(), out, 24);
             std::printf("%s %s done\n", id.c_str(), v.tag.c_str());

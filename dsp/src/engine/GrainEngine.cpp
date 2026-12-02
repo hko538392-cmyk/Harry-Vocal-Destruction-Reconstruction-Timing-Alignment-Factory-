@@ -17,6 +17,10 @@ constexpr double kNormFloor = 0.5;               ///< window-sum normalisation f
 constexpr double kMinVoicedOutFraction = 0.25;   ///< most a shiftable region can be compressed
 constexpr double kFallbackPeriodSec = 0.005;     ///< grain grid for a region with < 2 marks
 constexpr int kEdgePeriods = 2;                  ///< virtual marks past each region edge
+/// Grain window half-lengths in mark intervals: 1.25 = 2.5-period grains (task 6.6). Two-period grains
+/// copy each repeated/dropped period whole (the "mechanical" PSOLA repetition on real voices); three
+/// periods smear the glottal pulse and colour the long-term spectrum (dips to -6 dB at +200 c).
+constexpr double kGrainHalfScale = 1.25;
 constexpr int kSincHalf = 8;                     ///< fractional read: 16-tap Kaiser-windowed sinc
 constexpr double kKaiserBeta = 8.0;
 constexpr double kLfBinSec = 0.001;   ///< local-mean bins (triangle-averaged, ~1 kHz rate)
@@ -497,7 +501,7 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
     }
 
     auto* dbg = debug_.stats;
-    const double ws = debug_.windowScale;
+    const double ws = debug_.windowScale > 0.0 ? debug_.windowScale : kGrainHalfScale;
     for (size_t ri = 0; ri < regions.size(); ++ri)
     {
         const Region& r = regions[ri];
@@ -603,7 +607,8 @@ void GrainEngine::process(const AudioBuffer& in, const PitchMarks& pmarks, const
             maxInterval = std::max(maxInterval, G[i] - G[i - 1]);
         const auto halfL = [&](size_t i) { return i > 0 ? G[i] - G[i - 1] : G[1] - G[0]; };
         const auto halfR = [&](size_t i) { return i + 1 < G.size() ? G[i + 1] - G[i] : G[i] - G[i - 1]; };
-        // Grain window half-lengths (debug windowScale; 1 in production).
+        // Grain window half-lengths: kGrainHalfScale x the intervals to the neighbouring marks (a debug
+        // windowScale overrides the scale). Window-sum normalisation keeps ratio 1 an identity.
         const auto winL = [&](size_t i) { return ws * halfL(i); };
         const auto winR = [&](size_t i) { return ws * halfR(i); };
 

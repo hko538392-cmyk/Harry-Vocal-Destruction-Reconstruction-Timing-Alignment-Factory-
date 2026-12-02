@@ -385,13 +385,93 @@ TEST_CASE("pitchmarks_joins_vowel_fry_vowel", "[pitchmarks]")
     for (double sr : kRates)
     {
         checkJoins(sr, -200.0, -200.0, "clean");
-        // Breathy vowels: the residual alone is not "pulsed", so the vowels take the fundamental-phase
-        // fallback while the fry keeps its glottal pulses.
+        // Breathy vowels (-12 dB white noise). Below 3 kHz their residual is still pulsed, so since task
+        // 6.6 they are marked in glottal mode like the fry (before, the full-band residual read as not
+        // pulsed and they took the fundamental-phase fallback). The interval bound holds either way;
+        // per-mark pulse alignment is not asserted here because a few breathy marks still sit up to
+        // ~0.3 period off (task 6.6 report).
         checkJoins(sr, -12.0, -12.0, "breathy");
         // ... with a vowel whose fundamental peaks ~0.2 period away from its glottal pulse.
         checkJoins(sr, -12.0, -12.0, "breathy u", {250.0, 600.0, 2400.0});
-        // Mixed run: one marking mode for the whole run.
+        // Mixed run: one marking mode for the whole run (glottal since task 6.6).
         checkJoins(sr, -200.0, -12.0, "clean-then-breathy u", {250.0, 600.0, 2400.0});
+    }
+}
+
+TEST_CASE("pitchmarks_glottal_under_noise_floor", "[pitchmarks]")
+{
+    // Recorded voices always carry a floor between the glottal pulses (room, preamp, aspiration). It
+    // must not push a clearly pulsed voice into the constant-phase fallback: (a) a quiet broadband floor
+    // (-24 dB re the vowel's RMS) at 100 and 130 Hz, (b) a strong floor (-6 dB) at low f0 (70 and
+    // 100 Hz), where the per-period crest stays high but the gap between pulses is long. Every run is
+    // marked in glottal mode and every mark (away from the abrupt ends) sits within 0.1 period of a
+    // true glottal pulse. A pure sinusoid (no pulse at all) still takes the fallback.
+    struct Case
+    {
+        double f0, noiseDb;
+    };
+    for (double sr : kRates)
+        for (const Case c : {Case{100.0, -24.0}, Case{130.0, -24.0}, Case{70.0, -6.0}, Case{100.0, -6.0}})
+        {
+            const double sec = 1.0;
+            auto v = sig::vowel(c.f0, kFormants, sec, sr, 1.0);
+            double e = 0.0;
+            for (float x : v.data[0])
+                e += static_cast<double>(x) * x;
+            const double rms = std::sqrt(e / static_cast<double>(v.frames()));
+            const auto noise = sig::noiseBurst(sec, sr, rms * std::pow(10.0, c.noiseDb / 20.0) * std::sqrt(3.0), 7u);
+            for (size_t i = 0; i < v.frames(); ++i)
+                v.data[0][i] += noise.data[0][i];
+            const auto buf = padded(v);
+            auto truth = sig::vowelPulsePositions(c.f0, sec, sr, 1.0);
+            for (double& p : truth)
+                p += static_cast<double>(padFrames(sr));
+
+            const float* x = buf.data[0].data();
+            const auto track = hvda::trackPitch(x, buf.frames(), sr);
+            const auto segs = hvda::classifySegments(x, buf.frames(), sr, track);
+            std::vector<hvda::PitchMarkRunInfo> runs;
+            const auto pm = hvda::findPitchMarks(x, buf.frames(), sr, track, segs, &runs);
+            CAPTURE(sr, c.f0, c.noiseDb, runs.size(), pm.marks.size());
+            REQUIRE(!runs.empty());
+            for (const auto& r : runs)
+            {
+                CAPTURE(r.lo, r.hi, r.medianCrest, r.medianClarity);
+                if (r.hasVoiced)
+                    CHECK(r.glottal);
+            }
+            const double period = sr / c.f0;
+            const double lo = static_cast<double>(padFrames(sr)) + 0.05 * sr;
+            const double hi = static_cast<double>(padFrames(sr)) + (sec - 0.05) * sr;
+            double worst = 0.0;
+            size_t checked = 0;
+            for (int64_t m : pm.marks)
+            {
+                if (static_cast<double>(m) < lo || static_cast<double>(m) >= hi)
+                    continue;
+                ++checked;
+                worst = std::max(worst, std::fabs(static_cast<double>(m) - truth[nearestIndex(truth, static_cast<double>(m))]));
+            }
+            metric("noise floor f0=" + std::to_string(int(c.f0)) + " db=" + std::to_string(int(c.noiseDb)) + " worst offset (periods)", sr,
+                   worst / period);
+            CAPTURE(worst / period, checked);
+            CHECK(checked > static_cast<size_t>(0.8 * sec * c.f0));
+            CHECK(worst <= 0.1 * period);
+        }
+    // No pulse at all: the fallback (constant phase of the fundamental) is kept.
+    for (double sr : kRates)
+    {
+        const auto buf = padded(sig::glide(150.0, 300.0, 1.0, sr));
+        const float* x = buf.data[0].data();
+        const auto track = hvda::trackPitch(x, buf.frames(), sr);
+        const auto segs = hvda::classifySegments(x, buf.frames(), sr, track);
+        std::vector<hvda::PitchMarkRunInfo> runs;
+        (void)hvda::findPitchMarks(x, buf.frames(), sr, track, segs, &runs);
+        CAPTURE(sr, runs.size());
+        REQUIRE(!runs.empty());
+        for (const auto& r : runs)
+            if (r.hasVoiced)
+                CHECK(!r.glottal);
     }
 }
 

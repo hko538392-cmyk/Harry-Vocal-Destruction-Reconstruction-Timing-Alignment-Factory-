@@ -78,12 +78,13 @@ int main(int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::cerr << "usage: hvda_render_preview <list-file> [--cents=-200,200] [--seconds=30]\n";
+        std::cerr << "usage: hvda_render_preview <list-file> [--cents=-200,200] [--seconds=30] [--out=preview]\n";
         return 2;
     }
     std::string listPath = argv[1];
     std::vector<float> centsList = {-200.f, 200.f};
     double seconds = 30.0;
+    std::string outName = "preview"; // folder under the git-ignored tools/spike/out/
     for (int i = 2; i < argc; ++i)
     {
         std::string a = argv[i];
@@ -96,6 +97,8 @@ int main(int argc, char** argv)
         }
         else if (a.rfind("--seconds=", 0) == 0)
             seconds = std::stod(a.substr(10));
+        else if (a.rfind("--out=", 0) == 0)
+            outName = a.substr(6);
         else { std::cerr << "unknown argument " << a << "\n"; return 2; }
     }
 
@@ -109,7 +112,12 @@ int main(int argc, char** argv)
         inputs.push_back(line);
     }
 
-    const fs::path outDir = fs::path("tools/spike/out/preview");
+    if (outName.empty() || outName.find('/') != std::string::npos || outName.find("..") != std::string::npos)
+    {
+        std::cerr << "--out takes a plain folder name under tools/spike/out/\n";
+        return 2;
+    }
+    const fs::path outDir = fs::path("tools/spike/out") / outName;
     fs::create_directories(outDir);
     std::ofstream index(outDir / "index.txt");
 
