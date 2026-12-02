@@ -1,5 +1,7 @@
 #include <hvda/analysis/PitchTrack.h>
 
+#include "common/Fft.h"
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -12,6 +14,7 @@ namespace hvda
 namespace
 {
 constexpr double kPi = 3.14159265358979323846;
+using detail::Fft;
 
 // --- Tuning (named constants; costs are in "nats-like" units, lower is better) -------------------
 constexpr int kMaxCandidates = 8;           ///< CMND dips kept per frame (after penalties)
@@ -63,60 +66,6 @@ constexpr double kPrerollSec = 0.05;        ///< filter pre-roll before each fra
 /// (Measured: the 200 Hz dip of a {1, 0.6} period-doubled pulse train reads CMND 0.337 at 44.1 kHz
 /// unfiltered vs 0.124 with this lowpass at 44.1/48/96 kHz.)
 constexpr double kLowpassHz = 4000.0;
-
-// --- Radix-2 complex FFT (double, deterministic, preplanned) ------------------------------------
-class Fft
-{
-public:
-    explicit Fft(int size) : n_(size), rev_(static_cast<size_t>(size)), tw_(static_cast<size_t>(size / 2))
-    {
-        int bits = 0;
-        while ((1 << bits) < n_)
-            ++bits;
-        for (int i = 0; i < n_; ++i)
-        {
-            int r = 0;
-            for (int b = 0; b < bits; ++b)
-                r |= ((i >> b) & 1) << (bits - 1 - b);
-            rev_[static_cast<size_t>(i)] = r;
-        }
-        for (int k = 0; k < n_ / 2; ++k)
-            tw_[static_cast<size_t>(k)] = std::polar(1.0, -2.0 * kPi * k / n_);
-    }
-
-    /// In place. inverse = true computes the unscaled inverse transform.
-    void run(std::complex<double>* x, bool inverse) const
-    {
-        for (int i = 0; i < n_; ++i)
-        {
-            const int r = rev_[static_cast<size_t>(i)];
-            if (r > i)
-                std::swap(x[i], x[r]);
-        }
-        for (int len = 2; len <= n_; len <<= 1)
-        {
-            const int half = len / 2, step = n_ / len;
-            for (int s = 0; s < n_; s += len)
-                for (int k = 0; k < half; ++k)
-                {
-                    std::complex<double> w = tw_[static_cast<size_t>(k * step)];
-                    if (inverse)
-                        w = std::conj(w);
-                    const std::complex<double> a = x[s + k];
-                    const std::complex<double> b = x[s + k + half] * w;
-                    x[s + k] = a + b;
-                    x[s + k + half] = a - b;
-                }
-        }
-    }
-
-    int size() const { return n_; }
-
-private:
-    int n_;
-    std::vector<int> rev_;
-    std::vector<std::complex<double>> tw_;
-};
 
 /// RBJ highpass biquad (direct form I, double).
 struct Biquad

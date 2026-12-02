@@ -2,6 +2,8 @@
 
 #include <hvda/analysis/PitchTrack.h>
 
+#include "common/Fft.h"
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -14,6 +16,7 @@ namespace hvda
 namespace
 {
 constexpr double kPi = 3.14159265358979323846;
+using detail::Fft;
 
 // --- Features -----------------------------------------------------------------------------------
 constexpr double kHopSec = 0.010;    ///< DTW frame hop
@@ -53,54 +56,6 @@ constexpr double kStepPenalty = 0.1;
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
 bool isShiftable(SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; }
-
-// Radix-2 complex FFT (same algorithm as PitchTrack.cpp's private one; spike-local copy).
-class Fft
-{
-public:
-    explicit Fft(int size) : n_(size), rev_(static_cast<size_t>(size)), tw_(static_cast<size_t>(size / 2))
-    {
-        int bits = 0;
-        while ((1 << bits) < n_)
-            ++bits;
-        for (int i = 0; i < n_; ++i)
-        {
-            int r = 0;
-            for (int b = 0; b < bits; ++b)
-                r |= ((i >> b) & 1) << (bits - 1 - b);
-            rev_[static_cast<size_t>(i)] = r;
-        }
-        for (int k = 0; k < n_ / 2; ++k)
-            tw_[static_cast<size_t>(k)] = std::polar(1.0, -2.0 * kPi * k / n_);
-    }
-
-    void run(std::complex<double>* x) const
-    {
-        for (int i = 0; i < n_; ++i)
-        {
-            const int r = rev_[static_cast<size_t>(i)];
-            if (r > i)
-                std::swap(x[i], x[r]);
-        }
-        for (int len = 2; len <= n_; len <<= 1)
-        {
-            const int half = len / 2, step = n_ / len;
-            for (int s = 0; s < n_; s += len)
-                for (int k = 0; k < half; ++k)
-                {
-                    const std::complex<double> a = x[s + k];
-                    const std::complex<double> b = x[s + k + half] * tw_[static_cast<size_t>(k * step)];
-                    x[s + k] = a + b;
-                    x[s + k + half] = a - b;
-                }
-        }
-    }
-
-private:
-    int n_;
-    std::vector<int> rev_;
-    std::vector<std::complex<double>> tw_;
-};
 
 std::vector<float> toMono(const AudioBuffer& b)
 {
@@ -178,7 +133,7 @@ Features computeFeatures(const std::vector<float>& x, double sr, int64_t hop, co
             if (s >= 0 && s < n)
                 buf[static_cast<size_t>(k)] = x[static_cast<size_t>(s)] * win[static_cast<size_t>(k)];
         }
-        fft.run(buf.data());
+        fft.run(buf.data(), false);
         for (int k = 0; k < bins; ++k)
             pw[static_cast<size_t>(k)] = std::norm(buf[static_cast<size_t>(k)]);
         for (int m = 0; m < kNumMel; ++m)
