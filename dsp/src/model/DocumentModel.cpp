@@ -112,9 +112,29 @@ void DocumentModel::restore(const SessionState& state, const IdRemap& remap, con
         const std::string id = remap ? remap(ms.modPersistentId) : ms.modPersistentId;
         const std::string src = remap ? remap(ms.sourcePersistentId) : ms.sourcePersistentId;
         detach(id);
-        // Join the state's group if members of it are present, else (re)create it.
-        const std::string group = ms.sharedGroupId.empty() ? freshGroupId(id) : ms.sharedGroupId;
-        groups_[group] = ms.edits;
+        std::string group = ms.sharedGroupId.empty() ? freshGroupId(id) : ms.sharedGroupId;
+        auto live = groups_.find(group);
+        if (live != groups_.end())
+        {
+            // The group id is live. It is the same group if one of its members is also a member of the
+            // state's group (live edits win, so take edits stay shared); otherwise it is an unrelated
+            // group that happens to share the id, and the restored mod gets a fresh group instead.
+            bool related = false;
+            for (const auto& other : state.modifications)
+            {
+                if (other.sharedGroupId != ms.sharedGroupId)
+                    continue;
+                auto m = mods_.find(remap ? remap(other.modPersistentId) : other.modPersistentId);
+                related = related || (m != mods_.end() && m->second.groupId == group);
+            }
+            if (!related)
+            {
+                group = freshGroupId(id);
+                groups_[group] = ms.edits;
+            }
+        }
+        else
+            groups_[group] = ms.edits;
         mods_[id] = {src, group};
         ++structRev_;
     }
