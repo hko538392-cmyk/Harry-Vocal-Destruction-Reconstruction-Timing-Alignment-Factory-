@@ -22,6 +22,7 @@
 - ARA declarations: `ARA_CONTENT_TYPES` notes + pitch; `ARA_PLAYBACK_TRANSFORMATION_FLAGS` time-stretch (for Align).
 - macOS only. `CMAKE_OSX_ARCHITECTURES "arm64;x86_64"` and `CMAKE_OSX_DEPLOYMENT_TARGET "11.0"` set **before `project()`**; hidden visibility; `-ffp-contract=off` on `hvda_dsp` (bit-identical renders across archs). A separate native-arch build config for TSan.
 - Formats AU + VST3. No AAX in M1 — but **start Avid developer + PACE paperwork now** (Q4); Pro Tools' one-ARA-slot-per-track is where the "one slot" claim pays off.
+- **No-record rule (Harry, binding):** the user never records, transfers or bounces audio into HVDA. In ARA hosts, inserting HVDA Editor is the whole setup: all regions on the track (incl. later takes/comps) analyse automatically in the background with per-region progress; no Transfer/Capture button is shown in ARA hosts. Non-ARA fallback (M4) captures automatically on first playback and accepts dropped files. Any step before the user can see and drag notes is a defect.
 - No GPL dependencies (Rubber Band forbidden).
 - Audio thread: no allocation, locks, file I/O, logging, exceptions.
 - Edit positions in source-sample time (int64); no musical-time fields (#17). Note identity is derived from a sample range, never from analysis-generated IDs.
