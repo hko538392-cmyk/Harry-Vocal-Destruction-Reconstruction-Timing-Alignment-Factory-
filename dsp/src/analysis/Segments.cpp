@@ -71,6 +71,9 @@ constexpr double kRecoverRoughPooled = 0.6;
 constexpr double kRecoverRoughCandConf = 0.6;
 /// Voice-like frames failing both tests may be bridged when a passing frame follows within this.
 constexpr double kRecoverBridgeSec = 0.010;
+/// Recovery reach from a run edge: well inside kSegmentContextSec, so a label in a range depends only
+/// on run edges the range's context still sees (sub-range determinism, design #16).
+constexpr double kRecoverReachSec = 0.060;
 /// Short gaps left inside a phrase after recovery (articulation transitions where the waveform
 /// changes shape within a period or two, voiced stop closures) are merged into the voice when they
 /// are no longer than this (a real fricative or burst + closure between syllables lasts longer or
@@ -80,9 +83,8 @@ constexpr double kMergeGapSec = 0.060;
 /// noise and bursts > 0.3)...
 constexpr double kMergeMaxHf = 0.20;
 /// ...and every frame is either still roughly periodic at the neighbours' f0 (pooled aligned NACF,
-/// white noise reads ~0.2) or silence-like (this far below the quieter neighbour)...
-constexpr double kMergeNacf = 0.35;
-constexpr double kMergeQuietDb = 15.0;
+/// white noise reads ~0.2) or silent (below the activity threshold: a stop closure)...
+constexpr double kMergeNacf = 0.5;
 /// ...and no frame is louder than the louder neighbour by more than this (a burst).
 constexpr double kMergeBurstDb = 3.0;
 /// Lowpass settling pre-roll before each NACF window (a 3 kHz 2-pole settles in well under 1 ms).
@@ -611,11 +613,13 @@ private:
             extend(a, -1);
             extend(b, +1);
         }
+        fryLab_ = lab_; // the fry stage judges the tracker's voicing, see labelAperiodic
         recoverPeriodic();
         mergeVoicedGaps();
         for (size_t f = 0; f < F; ++f)
-            if (lab_[f] == kVoi && hz_[f] < kCreakMaxHz)
-                lab_[f] = kCreak; // tracked sub-60 Hz phonation is fry
+            for (auto* l : {&lab_, &fryLab_})
+                if ((*l)[f] == kVoi && hz_[f] < kCreakMaxHz)
+                    (*l)[f] = kCreak; // tracked sub-60 Hz phonation is fry
     }
 
     /// Periodic voice the tracker rejected (fast scoops and glides, octave-ambiguous frames, quieter
@@ -651,6 +655,10 @@ private:
         }
         // One frame's test at running f0 `hz`: on success returns true with the frame's measured f0.
         auto passes = [&](size_t f, double hz, double edgeHz, double& newHz, double& conf) {
+            // A silent frame (bridged into activity, e.g. a stop closure) is never voice, however
+            // periodic the neighbouring vowel inside its NACF window looks.
+            if (frameDb_[f] < kSilenceOffDb)
+                return false;
             const bool quiet = frameDb_[f] < kBreathMaxDb;
             double cands[4] = {hz, 0.0, 0.0, 0.0};
             int nc = 1;
@@ -677,6 +685,8 @@ private:
                     continue;
                 if (quiet && std::fabs(sr_ / period / edgeHz - 1.0) > kRecoverQuietFrac)
                     continue;
+                if (sr_ / period < kCreakMaxHz) // never drift into the fry range (it would become Creak)
+                    continue;
                 newHz = sr_ / period;
                 conf = r;
                 return true;
@@ -686,13 +696,16 @@ private:
         // A frame that fails but is still voice-like (no high-band noise, pooled NACF >= kMergeNacf at
         // the running f0) may be bridged when a passing frame follows within kRecoverBridgeSec.
         const auto bridge = static_cast<int64_t>(std::lround(kRecoverBridgeSec * sr_ / static_cast<double>(hop_)));
+        const auto reach = static_cast<int64_t>(std::lround(kRecoverReachSec * sr_ / static_cast<double>(hop_)));
         auto walk = [&](size_t from, int dir) {
             const double edgeHz = hz_[from];
             double hz = edgeHz;
             const auto usable = [&](int64_t fi) {
                 return fi >= 0 && fi < static_cast<int64_t>(F) && active_[static_cast<size_t>(fi)] && lab_[static_cast<size_t>(fi)] == kAper;
             };
-            for (int64_t fi = static_cast<int64_t>(from) + dir; usable(fi);)
+            const int64_t limit = static_cast<int64_t>(from) + dir * reach; // last frame the walk may label
+            const auto within = [&](int64_t fi) { return dir > 0 ? fi <= limit : fi >= limit; };
+            for (int64_t fi = static_cast<int64_t>(from) + dir; usable(fi) && within(fi);)
             {
                 double newHz = 0.0, conf = 0.0;
                 if (passes(static_cast<size_t>(fi), hz, edgeHz, newHz, conf))
@@ -711,7 +724,7 @@ private:
                     const auto g = static_cast<size_t>(gi);
                     if (!usable(gi) || frameDb_[g] < kBreathMaxDb || hfFraction(g) >= kMergeMaxHf || nacf(g, hz, true) < kMergeNacf)
                         break;
-                    if (usable(fi + dir * k) && passes(static_cast<size_t>(fi + dir * k), hz, edgeHz, newHz, conf))
+                    if (usable(fi + dir * k) && within(fi + dir * k) && passes(static_cast<size_t>(fi + dir * k), hz, edgeHz, newHz, conf))
                         land = fi + dir * k;
                 }
                 if (land < 0)
@@ -754,9 +767,10 @@ private:
 
     /// Short rigid gaps inside a phrase (see kMergeGapSec): an aperiodic or silent stretch of at most
     /// kMergeGapSec between two voiced runs becomes Voiced when it holds no frication (high-band
-    /// fraction), no burst (level jump) and every frame is either roughly periodic at the neighbours'
-    /// f0 or silence-like. Each such gap was two shifted<->unshifted joins tens of ms apart: an audible
-    /// pitch flip and a stutter on fast delivery. Consonants with noise stay unshifted (#1).
+    /// fraction), no burst (level jump) and every frame is either periodic at the neighbours' f0
+    /// (kMergeNacf) or silent (kSil; a quiet but active frame, e.g. a short "h", must be periodic).
+    /// Each such gap was two shifted<->unshifted joins tens of ms apart: an audible pitch flip and a
+    /// stutter on fast delivery. Consonants with noise stay unshifted (#1).
     void mergeVoicedGaps()
     {
         const size_t F = lab_.size();
@@ -791,7 +805,10 @@ private:
                     ok = false;
                     break;
                 }
-                if (frameDb_[i] <= std::min(left, right) - kMergeQuietDb)
+                // Silence-like only when the frame is below the activity threshold (a stop closure):
+                // quiet but active noise ("h", aspiration) has a low high-band fraction too and must
+                // show periodicity like any other frame.
+                if (lab_[i] == kSil)
                     continue;
                 const double u = (static_cast<double>(i - f) + 1.0) / (static_cast<double>(g - f) + 1.0);
                 const double hz = hzA * std::pow(hzB / hzA, u);
@@ -947,30 +964,42 @@ private:
     void labelAperiodic()
     {
         const size_t F = lab_.size();
+        // The fry tests run on the labels as they stood before recoverPeriodic/mergeVoicedGaps (fryLab_,
+        // where those frames are still aperiodic): recovered onsets otherwise change which runs touch
+        // voice and how long they are, so a burst or breath next to a recovered frame could pass the
+        // pulse tests, and a breath run longer than the label context could pass on the part a
+        // sub-range sees (#1, design #16). A frame is relabelled Creak only where lab_ still holds it
+        // aperiodic; recovered voice stays Voiced.
+        std::vector<Label>& L = fryLab_;
+        const auto toCreak = [&](size_t i, double c) {
+            if (L[i] == kAper)
+                L[i] = kCreak;
+            if (lab_[i] == kAper)
+            {
+                lab_[i] = kCreak;
+                conf_[i] = c;
+            }
+        };
         // Fry candidates: maximal runs of aperiodic + tracked-creak frames touching voiced audio (or
         // containing tracked creak). The pulse test runs over the whole run: the tracker often locks
         // onto parts of a jittered fry, splitting the aperiodic remainder into runs too short to judge.
         for (size_t f = 0; f < F;)
         {
-            if (lab_[f] != kAper && lab_[f] != kCreak)
+            if (L[f] != kAper && L[f] != kCreak)
             {
                 ++f;
                 continue;
             }
             size_t g = f;
             bool hasAper = false, hasCreak = false;
-            for (; g < F && (lab_[g] == kAper || lab_[g] == kCreak); ++g)
-                (lab_[g] == kAper ? hasAper : hasCreak) = true;
+            for (; g < F && (L[g] == kAper || L[g] == kCreak); ++g)
+                (L[g] == kAper ? hasAper : hasCreak) = true;
             const size_t a = f, b = g - 1;
-            const bool nextToVoice = (a > 0 && lab_[a - 1] == kVoi) || (b + 1 < F && lab_[b + 1] == kVoi);
+            const bool nextToVoice = (a > 0 && L[a - 1] == kVoi) || (b + 1 < F && L[b + 1] == kVoi);
             double regularity = 0.0;
             if (hasAper && (nextToVoice || hasCreak) && pulseTrainHz(a, b, regularity) > 0.0)
                 for (size_t i = a; i <= b; ++i)
-                    if (lab_[i] == kAper)
-                    {
-                        lab_[i] = kCreak;
-                        conf_[i] = clamp01(regularity);
-                    }
+                    toCreak(i, clamp01(regularity));
             f = g;
         }
         // Conservative fallback inside a note: a stretch between two voiced runs that still holds
@@ -980,51 +1009,58 @@ private:
         // between quiet pulses, so the test sees the whole fry, not fragments of it.
         const auto shortVoi = static_cast<size_t>(std::lround(kFryVoicedFragmentSec * sr_ / static_cast<double>(hop_)));
         const auto shortSil = static_cast<size_t>(std::lround(kFrySilentGapSec * sr_ / static_cast<double>(hop_)));
-        auto runEnd = [&](size_t f) { // end (exclusive) of the run of lab_[f]
-            size_t g = f;
-            while (g < F && lab_[g] == lab_[f])
-                ++g;
-            return g;
-        };
-        for (size_t f = 0; f < F;)
+        // Run over both labelings; a frame becomes Creak only where both stretches pass (the
+        // pre-recovery stretch keeps a stop closure + burst out of a recovered onset's stretch, the
+        // post-recovery one keeps a short "h" from riding on the vowel edges recovery took away).
+        std::vector<double> loose[2] = {std::vector<double>(F, -1.0), std::vector<double>(F, -1.0)};
+        for (int pass = 0; pass < 2; ++pass)
         {
-            if (lab_[f] != kVoi)
+            const std::vector<Label>& M = pass == 0 ? L : lab_;
+            auto runEnd = [&](size_t f) { // end (exclusive) of the run of M[f]
+                size_t g = f;
+                while (g < F && M[g] == M[f])
+                    ++g;
+                return g;
+            };
+            for (size_t f = 0; f < F;)
             {
-                ++f;
-                continue;
-            }
-            // f starts a voiced run; the candidate stretch starts at its end.
-            const size_t a = runEnd(f);
-            size_t g = a;
-            bool hasAper = false, closed = false;
-            while (g < F)
-            {
-                const size_t e = runEnd(g);
-                const Label l = lab_[g];
-                if (l == kAper || l == kCreak)
-                    hasAper = hasAper || l == kAper;
-                else if (l == kSil && e - g > shortSil)
-                    break;
-                else if (l == kVoi && (e - g > shortVoi || e == F))
+                if (M[f] != kVoi)
                 {
-                    closed = true; // the next long voiced run
-                    break;
+                    ++f;
+                    continue;
                 }
-                g = e;
+                // f starts a voiced run; the candidate stretch starts at its end.
+                const size_t a = runEnd(f);
+                size_t g = a;
+                bool hasAper = false, closed = false;
+                while (g < F)
+                {
+                    const size_t e = runEnd(g);
+                    const Label l = M[g];
+                    if (l == kAper || l == kCreak)
+                        hasAper = hasAper || l == kAper;
+                    else if (l == kSil && e - g > shortSil)
+                        break;
+                    else if (l == kVoi && (e - g > shortVoi || e == F))
+                    {
+                        closed = true; // the next long voiced run
+                        break;
+                    }
+                    g = e;
+                }
+                if (closed && hasAper && g > a)
+                {
+                    double score = 0.0;
+                    if (looseFry(a, g - 1, score))
+                        for (size_t i = a; i < g; ++i)
+                            loose[pass][i] = score;
+                }
+                f = std::max(g, a); // a > f: always progresses
             }
-            if (closed && hasAper && g > a)
-            {
-                double score = 0.0;
-                if (looseFry(a, g - 1, score))
-                    for (size_t i = a; i < g; ++i)
-                        if (lab_[i] == kAper)
-                        {
-                            lab_[i] = kCreak;
-                            conf_[i] = clamp01(kLooseConfidence * score);
-                        }
-            }
-            f = std::max(g, a); // a > f: always progresses
         }
+        for (size_t i = 0; i < F; ++i)
+            if (loose[0][i] >= 0.0 && loose[1][i] >= 0.0)
+                toCreak(i, clamp01(kLooseConfidence * loose[1][i]));
         for (size_t f = 0; f < F;)
         {
             if (lab_[f] != kAper)
@@ -1292,6 +1328,7 @@ private:
     const PitchTrack& track_;
     int64_t start_, rs_, re_;
     int64_t hop_ = 0, half_ = 0;
+    std::vector<Label> fryLab_;
     int64_t jFirst_ = 0, jLast_ = 0, eLo_ = 0, eHi_ = 0, kLo_ = 0, readLo_ = 0, readHi_ = 0;
     std::vector<double> microE_, microH_;
     std::vector<int64_t> microN_;

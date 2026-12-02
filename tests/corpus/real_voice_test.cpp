@@ -496,10 +496,14 @@ TEST_CASE("corpus_fast_delivery", "[corpus]")
     // frames inside consonant clusters and phrase-end segments (see the task 6.7 report). Gap marks:
     // none on the rap takes; p04's are a -42 dBFS tail where the tracker locks onto the 5th harmonic,
     // p05's isolated missed marks on sung ~880 Hz notes (bridged by the engine) — pinned, not zero.
+    // Fix round 1 (rule #1 outranks these numbers): recovery reach capped at 60 ms and kept above the
+    // fry range, the short-gap merge only across silence or periodic frames, and the fry tests on the
+    // pre-recovery labels give 1.03 / 1.09 / 2.16 / 1.07 s, 3.37 / 3.43 / 2.43 / 2.00 per s, 0 / 0 / 14
+    // / 3; p02's switch rate and p04 re-pinned (p04's gap marks are back at the v2 count).
     const std::map<std::string, FastPins> pins = {
         {"p01", {1.10, 3.4, 0, {12.75, 15.25, 20.75}}},
-        {"p02", {1.10, 3.3, 0, {12.75, 15.75, 26.25}}},
-        {"p04", {1.55, 2.1, 10, {9.00, 18.75, 26.50}}},
+        {"p02", {1.10, 3.5, 0, {12.75, 15.75, 26.25}}},
+        {"p04", {2.25, 2.5, 14, {9.00, 18.75, 26.50}}},
         {"p05", {1.15, 2.1, 3, {1.75, 7.75, 11.25}}},
     };
     int evaluated = 0;
@@ -563,6 +567,76 @@ TEST_CASE("corpus_fast_delivery", "[corpus]")
         CHECK(periodicRigid <= pin->second.maxPeriodicRigidSec);
         CHECK(switchRate <= pin->second.maxSwitchesPerSec);
         CHECK(fastGapMarks <= pin->second.maxFastGapMarks);
+    }
+    if (evaluated == 0)
+        FAIL("tests/corpus.local.json lists none of the pinned ids (p01, p02, p04, p05): nothing was evaluated");
+}
+
+TEST_CASE("corpus_subrange_equals_whole", "[corpus]")
+{
+    // Sub-range determinism on real voice (design #16; task 6.7 fix round 1): the 30 s excerpt is
+    // classified whole and in 0.6 s sub-ranges every 0.245 s (the track covers everything, so the only
+    // difference is the segmenter's own label context). Mismatching ranges and the summed mismatching
+    // time must not exceed base c3e3a11 (which already differs where a decision run longer than the
+    // context crosses a range edge, see Segments.h).
+    const auto corpus = readRealVoiceCorpus(std::string(HVDA_TESTS_SOURCE_DIR) + "/corpus.local.json");
+    if (corpus.empty())
+        SKIP("tests/corpus.local.json absent (internal corpus not available)");
+    struct SubPins
+    {
+        int maxRanges;
+        double maxSec;
+    };
+    const std::map<std::string, SubPins> pins = {
+        {"p01", {2, 0.103}}, {"p02", {1, 0.053}}, {"p04", {0, 0.0}}, {"p05", {0, 0.0}}}; // base: 2 / 0.102, 1 / 0.0525, 0, 0
+    int evaluated = 0;
+    for (const auto& [id, path] : corpus)
+    {
+        const auto pin = pins.find(id);
+        if (pin == pins.end())
+            continue;
+        ++evaluated;
+        CAPTURE(id);
+        const Excerpt ex = loadExcerpt(path, 30.0);
+        const double sr = ex.in.sampleRate;
+        const auto len = static_cast<int64_t>(ex.mono.size());
+        const PitchTrack track = trackPitch(ex.mono.data(), ex.mono.size(), sr);
+        const auto whole = classifySegments(ex.mono.data(), ex.mono.size(), sr, track);
+        int ranges = 0;
+        double sec = 0.0;
+        const auto step = static_cast<int64_t>(0.245 * sr), width = static_cast<int64_t>(0.6 * sr);
+        for (int64_t rs = 0; rs + width <= len; rs += step)
+        {
+            const auto sub = classifySegments(ex.mono.data(), ex.mono.size(), sr, track, 0, rs, rs + width);
+            int64_t bad = 0;
+            // Sweep both segmentations over [rs, rs + width).
+            size_t i = 0, j = 0;
+            int64_t pos = rs;
+            while (i < whole.size() && whole[i].end <= pos)
+                ++i;
+            while (pos < rs + width && i < whole.size() && j < sub.size())
+            {
+                while (j < sub.size() && sub[j].end <= pos)
+                    ++j;
+                if (j >= sub.size())
+                    break;
+                const int64_t next = std::min({whole[i].end, sub[j].end, rs + width});
+                if (whole[i].cls != sub[j].cls)
+                    bad += next - pos;
+                pos = next;
+                if (whole[i].end <= pos)
+                    ++i;
+            }
+            if (bad > 0)
+            {
+                ++ranges;
+                sec += static_cast<double>(bad) / sr;
+            }
+        }
+        std::printf("METRIC corpus_subrange %s mismatching ranges %d, %.3f s\n", id.c_str(), ranges, sec);
+        CAPTURE(ranges, sec);
+        CHECK(ranges <= pin->second.maxRanges);
+        CHECK(sec <= pin->second.maxSec);
     }
     if (evaluated == 0)
         FAIL("tests/corpus.local.json lists none of the pinned ids (p01, p02, p04, p05): nothing was evaluated");
