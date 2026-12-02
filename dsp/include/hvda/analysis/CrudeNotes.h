@@ -2,19 +2,13 @@
 
 #include <hvda/analysis/PitchTrack.h>
 #include <hvda/analysis/Segments.h>
+#include <hvda/model/SampleRange.h>
 
 #include <cstdint>
 #include <vector>
 
 namespace hvda
 {
-/// Half-open sample range [start, end).
-struct SampleRange
-{
-    int64_t start = 0;
-    int64_t end = 0;
-};
-
 /// A rough note: a stretch of voiced pitch around one stable centre. Not the note model (M3); just
 /// enough for the M0 spike's `correct` mode.
 struct CrudeNote

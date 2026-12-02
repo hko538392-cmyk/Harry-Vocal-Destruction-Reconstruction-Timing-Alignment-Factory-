@@ -2,7 +2,7 @@ add_library(hvda_test_support STATIC support/Signals.cpp)
 target_include_directories(hvda_test_support PUBLIC support)
 target_link_libraries(hvda_test_support PUBLIC hvda_dsp)
 
-add_executable(hvda_tests smoke_test.cpp io/wav_test.cpp analysis/pitch_track_test.cpp analysis/segments_test.cpp analysis/pitch_marks_test.cpp engine/grain_engine_test.cpp engine/formant_test.cpp corpus/real_voice_test.cpp align/dtw_spike_test.cpp analysis/crude_notes_test.cpp)
+add_executable(hvda_tests smoke_test.cpp io/wav_test.cpp analysis/pitch_track_test.cpp analysis/segments_test.cpp analysis/pitch_marks_test.cpp engine/grain_engine_test.cpp engine/formant_test.cpp corpus/real_voice_test.cpp align/dtw_spike_test.cpp analysis/crude_notes_test.cpp model/edit_test.cpp model/document_model_test.cpp)
 target_link_libraries(hvda_tests PRIVATE hvda_test_support Catch2::Catch2WithMain)
 # spike_cli_outputs drives the library behind hvda_spike; only present when HVDA_BUILD_SPIKE=ON (scripts/build.sh).
 if(TARGET hvda_spike_lib)
