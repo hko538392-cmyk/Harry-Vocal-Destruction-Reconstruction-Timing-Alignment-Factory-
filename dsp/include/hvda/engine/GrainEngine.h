@@ -1,0 +1,68 @@
+#pragma once
+
+#include <hvda/analysis/PitchMarks.h>
+#include <hvda/analysis/Segments.h>
+#include <hvda/engine/Maps.h>
+#include <hvda/io/Wav.h>
+
+#include <cstdint>
+#include <vector>
+
+namespace hvda
+{
+/// TD-PSOLA render engine: applies a PitchMap and a TimeMap to source audio, using the analysis
+/// cache (pitch marks + segments) for grain placement.
+///
+/// Layout. Segments are grouped into regions. Shiftable regions are maximal runs of Voiced/Creak
+/// segments (a Creak run with no Voiced segment in it is "isolated": it takes the PitchMap value of the
+/// nearest Voiced segment within 300 ms, measured edge to edge, else it is rigid). Rigid regions are
+/// Silence / Breath / Unvoiced (and unshifted isolated Creak, and any shiftable segment whose pitch is
+/// 0 throughout and whose TimeMap is a pure integer translation across it: those are copied bit for
+/// bit). A rigid region is copied unchanged (minus crossfade zones, below) and moved by its start: it
+/// lands at outAt(start) and keeps its length (never pitch-shifted or stretched, design #1). A shiftable region fills the output
+/// between its rigid neighbours (start = previous rigid end, end = outAt(end); at least 1/4 of its
+/// source length), following the TimeMap's shape scaled to fit: stretch is absorbed by voiced audio.
+///
+/// Shiftable regions. TD-PSOLA on the pitch marks inside the region: a mark interval > 1.6x the median
+/// of its (up to four) neighbouring intervals between Voiced marks is a missed mark and is split with
+/// interpolated virtual marks (no stretched grain); virtual marks extend the run past each edge (crossfade
+/// zone + two periods); a region with fewer than two marks uses a fixed 5 ms grid at ratio 1 (follows the
+/// TimeMap, never invents a pitch). Synthesis marks are walked forwards and backwards from the region's
+/// first real mark (so onsets keep their timing) over the whole region, never from the requested range:
+/// step = P / 2^(cents(u)/1200), u = source time of the mark, P = the selected analysis mark's interval
+/// to the next mark (at ratio 1 this reproduces the analysis marks exactly). Each synthesis mark takes the
+/// nearest analysis mark's grain: two periods (asymmetric Hann, half-lengths = the intervals to the
+/// neighbouring marks), read at the exact fractional offset (16-tap Kaiser-sinc) from the source minus
+/// its local mean (zero-phase < 35 Hz component: DC / rumble; this is the "per-grain mean removal"),
+/// overlap-added and divided by the window sum (floored at 0.5, so octave-down gaps taper instead of
+/// being amplified). The local mean is added back unshifted at the mapped source time.
+/// Joins between shiftable and rigid regions get a 5 ms crossfade placed inside the rigid region (the
+/// PSOLA output continues 5 ms into it): equal-power for the voice band, linear for the coherent local
+/// mean. Shifted voice is therefore never blended with an unshifted copy of itself; the rigid region is
+/// bit-identical except for those 5 ms zones (shared out if it is shorter than its zones).
+///
+/// Stereo: the given marks (mid-derived by the caller) and identical grains drive every channel.
+/// process() is a pure function of its inputs: any [outStart, outEnd) is bit-identical to the same
+/// samples of a whole render. It allocates (render worker, not the audio thread); no I/O, locks, logs.
+class GrainEngine
+{
+public:
+    explicit GrainEngine(double sampleRate);
+
+    /// Renders output samples [outStart, outEnd) into `out` (resized to in's channels x
+    /// (outEnd - outStart); out.data[c][i] is output sample outStart + i). Output positions outside the
+    /// rendered timeline [0, outputLength) are zero.
+    void process(const AudioBuffer& in, const PitchMarks& marks, const std::vector<Segment>& segments,
+                 const PitchMap& pitch, const TimeMap& time, AudioBuffer& out, int64_t outStart,
+                 int64_t outEnd) const;
+
+    /// End of the rendered timeline (output position of the source end) for these inputs.
+    int64_t outputLength(const AudioBuffer& in, const std::vector<Segment>& segments, const PitchMap& pitch,
+                         const TimeMap& time) const;
+
+private:
+    double sr_;
+    int64_t lfBin_;               ///< local-mean bin size (~1 ms)
+    std::vector<double> lfTaps_;  ///< zero-phase lowpass over local-mean bins
+};
+} // namespace hvda
