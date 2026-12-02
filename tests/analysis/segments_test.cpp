@@ -763,10 +763,103 @@ TEST_CASE("segments_fast_delivery_guards", "[segments]")
                             CHECK(allIn(segs, sr, t0 + 0.010, 0.24 - 0.005, [](SegmentClass c) { return c == SegmentClass::Breath; }));
                         }
                     }
+                    // A short insert the short-gap merge (<= 60 ms) can reach (fix round 1): 50 ms low-band noise
+                    // (high-band fraction ~0, not periodic). Short breaths and stops: segments_short_inserts_guard_fast.
+                    {
+                        auto low = sig::noiseBurst(0.05, sr, 0.5, 40u + seed);
+                        for (int k = 0; k < 2; ++k)
+                        {
+                            const double a = std::exp(-2.0 * 3.14159265358979323846 * 1500.0 / sr);
+                            double y = 0.0;
+                            for (auto& v : low.data[0])
+                                v = static_cast<float>(y = (1.0 - a) * v + a * y);
+                        }
+                        const auto segs = run(scaledTo(low, std::pow(10.0, -25.0 / 20.0)));
+                        CAPTURE(describe(segs, sr));
+                        CHECK(allIn(segs, sr, t0 + 0.003, 0.17 - 0.008, [&](SegmentClass c) { return !shiftableCls(c); }));
+                    }
                     {
                         const auto segs = run(sig::pulses(45.0, 0.15, sr, {0.5}, 10.0));
                         CAPTURE(describe(segs, sr));
                         CHECK(allIn(segs, sr, t0 + 0.010, 0.27 - 0.015, [](SegmentClass c) { return c == SegmentClass::Creak; }));
                     }
                 }
+}
+
+TEST_CASE("segments_short_h_noise_guard_fast", "[segments]")
+{
+    // Short formant-coloured "h" (the vowel's own resonators: low high-band fraction, quasi-periodic)
+    // between two 120 ms vowels, as in fast delivery: 35 / 50 ms at -25 / -30 / -35 dBFS, f0 110 / 150 /
+    // 220 Hz, 0 / 3 % jitter, 3 seeds x 3 vowel shapes x 3 rates = 162 cases per group. A case fails when
+    // any Voiced/Creak lies inside the "h" (8 ms margins). Regression gate (task 6.7 fix round 1): per
+    // group, failures must not exceed the count of base c3e3a11 (before the short-gap merge).
+    const std::array<std::array<double, 3>, 3> shapes = {kFormants, kFormantsI, {500.0, 900.0, 2500.0}};
+    struct Bound
+    {
+        double sec, db;
+        int maxFails;
+    };
+    const Bound bounds[] = {{0.035, -25, 3}, {0.035, -30, 5}, {0.035, -35, 5},
+                            {0.050, -25, 7}, {0.050, -30, 5}, {0.050, -35, 1}};
+    for (const auto& bd : bounds)
+    {
+        int fails = 0;
+        for (double sr : kRates)
+            for (double f0 : {110.0, 150.0, 220.0})
+                for (double jitter : {0.0, 3.0})
+                    for (uint32_t seed : {1u, 2u, 3u})
+                        for (size_t sh = 0; sh < shapes.size(); ++sh)
+                        {
+                            const auto h = formantNoise(bd.sec, sr, seed * 13u + static_cast<uint32_t>(sh), shapes[sh], bd.db);
+                            const auto buf = sig::concat({sig::vowel(f0, shapes[sh], 0.12, sr, jitter, seed), h,
+                                                          sig::vowel(f0, shapes[sh], 0.12, sr, jitter, seed + 100)});
+                            const auto segs = classify(buf);
+                            fails += allIn(segs, sr, 0.12 + 0.008, 0.12 + bd.sec - 0.008,
+                                           [](SegmentClass c) { return c != SegmentClass::Voiced && c != SegmentClass::Creak; })
+                                         ? 0
+                                         : 1;
+                        }
+        std::printf("METRIC short_h sec=%.3f db=%d fails %d\n", bd.sec, int(bd.db), fails);
+        CAPTURE(bd.sec, bd.db, fails, bd.maxFails);
+        CHECK(fails <= bd.maxFails);
+    }
+}
+
+TEST_CASE("segments_short_inserts_guard_fast", "[segments]")
+{
+    // Fix round 1: short inserts between 120 ms vowels that the short-gap merge (<= 60 ms) can reach.
+    // (a) a 40 ms white breath at -45 dBFS: no Voiced/Creak in its interior (5 / 10 ms margins);
+    // (b) a voiceless stop: 30 ms closure, 12 ms release burst (> 2 kHz), 20 ms formant aspiration at
+    // -30 dBFS: no Voiced/Creak in the release burst (the silent closure may be merged). Same grid as
+    // segments_fast_delivery_guards (36 cases each). Regression gate: failures no worse than base
+    // c3e3a11 (which labels some closure+burst stretches Creak via the loose fry test at 150 Hz, and
+    // one jittered 110 Hz breath edge Voiced).
+    int breathFails = 0, stopFails = 0;
+    const auto shiftableCls = [](SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; };
+    for (double sr : kRates)
+        for (double f0 : {110.0, 150.0, 220.0})
+            for (double jitter : {0.0, 3.0})
+                for (uint32_t seed : {1u, 2u})
+                {
+                    const auto vowel = [&](uint32_t s) { return sig::vowel(f0, kFormants, 0.12, sr, jitter, s); };
+                    const auto run = [&](const AudioBuffer& insert) {
+                        return classify(sig::concat({vowel(seed), insert, vowel(seed + 10), vowel(seed + 20)}));
+                    };
+                    {
+                        const auto segs = run(scaledTo(sig::noiseBurst(0.04, sr, 0.5, 50u + seed), std::pow(10.0, -45.0 / 20.0)));
+                        breathFails += allIn(segs, sr, 0.125, 0.15, [&](SegmentClass c) { return !shiftableCls(c); }) ? 0 : 1;
+                    }
+                    {
+                        const auto stop = sig::concat({sig::silence(0.03, sr), sig::noiseBurst(0.012, sr, 0.1, 60u + seed, 2000.0),
+                                                       formantNoise(0.02, sr, 70u + seed, kFormants, -30.0)});
+                        const auto segs = run(stop);
+                        const bool ok = allIn(segs, sr, 0.152, 0.162, [&](SegmentClass c) { return !shiftableCls(c); });
+                        stopFails += ok ? 0 : 1;
+                        if (!ok)
+                            dump("short_inserts stop fail f=" + std::to_string(int(f0)) + " j=" + std::to_string(int(jitter)), sr, segs);
+                    }
+                }
+    std::printf("METRIC short_inserts breathFails %d stopFails %d (of 36)\n", breathFails, stopFails);
+    CHECK(breathFails <= 1);
+    CHECK(stopFails <= 7);
 }
