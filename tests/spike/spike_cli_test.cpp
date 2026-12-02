@@ -138,6 +138,22 @@ TEST_CASE("spike_cli_outputs: correct mode pulls a short note less than a long o
     CHECK(notes[1][3] * full(notes[1][2]) >= 0.0); // same direction, never past the semitone
 }
 
+TEST_CASE("spike_cli_outputs: --short-note-min/--short-note-full change the per-note shift", "[spike]")
+{
+    TempDir t("correct_short_flags");
+    hvda::writeWav(t.str("in.wav"), sig::concat({sig::silence(0.2, kSr), sig::vowel(223.0, kVowel, 0.5, kSr), sig::silence(0.3, kSr),
+                                                 sig::vowel(230.0, kVowel, 0.1, kSr), sig::silence(0.3, kSr)}), 24);
+    // Curve moved below the 0.1 s note: it is now corrected fully.
+    REQUIRE(run({"pitch", "--in", t.str("in.wav"), "--mode", "correct", "--strength", "1.0", "--short-note-min", "0.01",
+                 "--short-note-full", "0.02", "--out-dir", t.str("o")}) == 0);
+    const auto notes = readNotes(t.path / "o" / "notes.csv");
+    REQUIRE(notes.size() == 2);
+    CHECK(notes[1][3] == Catch::Approx(std::round(notes[1][2] / 100.0) * 100.0 - notes[1][2]).margin(0.05));
+    std::string err;
+    CHECK(run({"pitch", "--in", t.str("in.wav"), "--mode", "correct", "--strength", "1.0", "--short-note-min", "0.2",
+               "--short-note-full", "0.1", "--out-dir", t.str("o2")}, &err) == 2);
+}
+
 namespace
 {
 double normCorr(const AudioBuffer& x, const AudioBuffer& y)

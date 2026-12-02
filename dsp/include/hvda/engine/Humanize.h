@@ -32,6 +32,12 @@ struct HumanizeParams
     /// A glide region shorter than this (a near-instant source jump) gets a linear ramp of this length
     /// centred on it instead, so the shift never changes faster than over 20 ms.
     double minGlideSpanSec = 0.020;
+    /// Glide-region detection smooths the contour over +/- this many 5 ms frames (vibrato-robust picks).
+    int detectHalfFrames = 4;
+    /// Following the source glide scales anything riding on the contour inside the region (vibrato,
+    /// wobble) by 1 + (sB - sA) / ((cB - cA) * progress span); that scale is capped to 1 +/- this by
+    /// blending towards a linear-in-time ramp (sign of the vibrato always kept).
+    double maxContourGain = 0.4;
 };
 
 /// Correct-mode pitch map that keeps a real vocal's motion (task 6.9).
@@ -44,10 +50,14 @@ struct HumanizeParams
 ///   from note A's centre cA to note B's centre cB, with progress phi(t) = (c(t) - cA) / (cB - cA)
 ///   (c = voiced track frames, 3-frame median), the region runs from the last frame tA (within
 ///   maxGlideSideSec before the boundary) with phi <= glideLo to the first frame tB (within
-///   maxGlideSideSec after) with phi >= glideHi, and the shift there is
-///   sA + (sB - sA) * clamp((phi - phi(tA)) / (phi(tB) - phi(tA)), 0, 1): continuous with the held
-///   shifts at both ends, and the output contour inside is an affine image of the singer's glide (its
-///   shape, rescaled to the corrected interval) instead of the source glide plus a 10 ms ramp. Frames
+///   maxGlideSideSec after) with phi >= glideHi (picks made on a +/- detectHalfFrames moving average, so
+///   vibrato crests do not decide them), and the shift there is
+///   sA + (sB - sA) * (alpha * clamp((phi - phi(tA)) / (phi(tB) - phi(tA)), 0, 1) + (1 - alpha) * tau),
+///   tau linear in time over the region: continuous with the held shifts at both ends. With alpha = 1
+///   the output contour inside is an affine image of the singer's glide (its shape, rescaled to the
+///   corrected interval) instead of the source glide plus a 10 ms ramp; alpha < 1 only where that affine
+///   map would scale vibrato riding on the glide by more than 1 +/- maxContourGain (small intervals,
+///   deep vibrato, large opposite shifts), and 0 when the region's progress span is under 0.5. Frames
 ///   outside the region hold sA / sB. Where no glide is found (or |cB - cA| < minGlideCents) a linear
 ///   ramp of +/- fallbackHalfSec is used; a region shorter than minGlideSpanSec (a near-instant jump)
 ///   becomes a linear ramp of that length centred on it.

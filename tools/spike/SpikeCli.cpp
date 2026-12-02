@@ -40,6 +40,8 @@ struct UsageError : std::runtime_error { using std::runtime_error::runtime_error
 const char* kUsage =
     "usage:\n"
     "  hvda_spike pitch --in x.wav --mode shift --semitones N | --mode correct --strength 0..1 --out-dir DIR\n"
+    "                   [--short-note-min S (0.05)] [--short-note-full S (0.15)]   (correct: notes <= min not\n"
+    "                   corrected, >= full fully, smoothstep between)\n"
     "                   [--blind [--seed N] [--against other.wav]] [--seconds S] [--lossless yes|no]\n"
     "  hvda_spike align --guide g.wav --dub d.wav [--tolerance-ms 25] --out-dir DIR\n"
     "                   [--blind --against other.wav [--seed N]]\n"
@@ -251,11 +253,10 @@ AudioBuffer signalsmithRender(const AudioBuffer& in, const PitchMap& pm)
 // ---- correct mode ----------------------------------------------------------------------------
 /// The library's humanized correction (hvda/engine/Humanize.h): per-note shift strength x w(length) x
 /// (nearest semitone - centre), held inside the note, changing across the source's own transition glide.
-PitchMap correctionMap(const std::vector<CrudeNote>& notes, const PitchTrack& track, double sr, double strength,
+PitchMap correctionMap(const std::vector<CrudeNote>& notes, const PitchTrack& track, double sr, HumanizeParams p,
                        std::vector<float>* shifts)
 {
-    HumanizeParams p;
-    p.strength = strength;
+    const double strength = p.strength;
     if (shifts)
         for (const auto& n : notes)
         {
@@ -331,6 +332,9 @@ int cmdPitch(Args& a, std::ostream& out)
     const double semis = mode == "shift" ? (a.has("semitones") ? a.num("semitones", 0) : throw UsageError("shift needs --semitones")) : 0.0;
     const double strength = mode == "correct" ? (a.has("strength") ? a.num("strength", 1) : throw UsageError("correct needs --strength")) : 0.0;
     if (strength < 0.0 || strength > 1.0) throw UsageError("--strength is 0..1");
+    const HumanizeParams hd;
+    const double shortMin = a.num("short-note-min", hd.noCorrectionSec), shortFull = a.num("short-note-full", hd.fullCorrectionSec);
+    if (shortMin < 0.0 || shortFull < shortMin) throw UsageError("need 0 <= --short-note-min <= --short-note-full (seconds)");
     const AudioBuffer in = loadExcerpt(a.need("in"), a.num("seconds", 0));
     if (in.frames() == 0) throw std::runtime_error("empty input");
 
@@ -342,7 +346,11 @@ int cmdPitch(Args& a, std::ostream& out)
     else
     {
         notes = crudeNotes(an.track, an.segs);
-        pm = correctionMap(notes, an.track, in.sampleRate, strength, &shifts);
+        HumanizeParams hp;
+        hp.strength = strength;
+        hp.noCorrectionSec = shortMin;
+        hp.fullCorrectionSec = shortFull;
+        pm = correctionMap(notes, an.track, in.sampleRate, hp, &shifts);
     }
 
     GrainEngine engine(in.sampleRate);
@@ -376,7 +384,7 @@ int cmdPitch(Args& a, std::ostream& out)
     const SibilantResult sib = sibilantLsd(monoMix(A), an.mono, in.sampleRate, an.segs);
     Json m;
     m.s("tool", "hvda_spike pitch").s("mode", mode);
-    if (mode == "shift") m.n("semitones", semis); else m.n("strength", strength).n("notes", static_cast<double>(notes.size()));
+    if (mode == "shift") m.n("semitones", semis); else m.n("strength", strength).n("notes", static_cast<double>(notes.size())).n("short_note_min_s", shortMin).n("short_note_full_s", shortFull);
     m.n("sample_rate", in.sampleRate).n("channels", in.channels).n("frames", static_cast<double>(in.frames()));
     m.n("sibilant_lsd_db", sib.lsdDb).n("sibilant_frames_measured", sib.frames);
     m.s("sibilant_band", "4-12 kHz, output A_hvda vs original, Unvoiced segments").n("sibilant_threshold_db", 1.0);

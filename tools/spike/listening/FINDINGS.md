@@ -66,3 +66,22 @@ tested on synthetic data with a known reference (`spike_cli_outputs`).
 | take | ref frames | octave error rate | gross error rate | voicing error rate |
 |------|------------|-------------------|------------------|--------------------|
 | pending reference | | | | |
+
+## Correct mode: short notes on fast delivery (task 6.9, product decision pending Harry)
+
+Since task 6.9, correct mode (`hvda::humanizedCorrection`) scales each note's correction by a smoothstep of
+the note's length:
+- notes of 50 ms or less are not corrected;
+- notes of 150 ms or more are corrected fully;
+- a 100 ms note is corrected halfway.
+
+What this changes on the rap takes:
+- 16–56 % of crude notes are under 150 ms.
+- Those notes used to be pulled 77–90 % of the way to the semitone. They are now pulled 21–53 % (means for p01–p05).
+- This keeps fast delivery from sounding tuned, but it also means fast passages are corrected less.
+
+Whether that is right is a listening call. Compare `m0_v2/pNN/correct` blind against `m0`, which uses the old map.
+
+To change the curve for listening, use `hvda_spike pitch --mode correct --short-note-min S --short-note-full S`:
+- the defaults are 0.05 and 0.15 seconds;
+- `--short-note-min 0 --short-note-full 0` restores full correction of every note.
