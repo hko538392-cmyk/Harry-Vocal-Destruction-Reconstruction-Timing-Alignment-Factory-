@@ -44,8 +44,16 @@ struct AlignStats
 ///
 /// Rigidity (Task 6 ruling): knots sit only at boundaries between shiftable (Voiced/Creak) and rigid
 /// (Silence/Breath/Unvoiced) runs of the dub, and inside shiftable runs. Every rigid run is translated
-/// with slope exactly 1 (never stretched); all warping happens inside Voiced/Creak. The map is strictly
-/// monotonic.
+/// with slope exactly 1 (never stretched); all warping happens inside Voiced/Creak, with every knot slope
+/// in [0.5, 2] (including runs cut by the buffer edge, whose free end is clamped against the other).
+/// The map is therefore strictly monotonic; the one exception is hard anchors that contradict each other
+/// (their straight line is used as given).
+///
+/// Release (phrase-end) error: a rigid gap (silence, breath) carries the offset of the onset after it,
+/// so the voiced end before the gap lands off the guide's release by the change of offset across the gap.
+/// Each offset lies within the tolerance of the reference line, so this error is at most 2 x toleranceMs
+/// (and the phrase-final vowel absorbs it within the [0.5, 2] slope limits). Only the take's last voiced
+/// end is snapped to the guide's.
 ///
 /// Pipeline: (1) global offset: cross-correlation of the two takes' voiced indicators on a 1 ms grid
 /// (+/- 500 ms); (2) per-10 ms features (MFCC-13 with per-take mean/variance normalisation, voicing
