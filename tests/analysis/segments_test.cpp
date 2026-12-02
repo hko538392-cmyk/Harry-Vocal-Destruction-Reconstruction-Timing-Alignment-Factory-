@@ -830,17 +830,30 @@ TEST_CASE("segments_short_inserts_guard_fast", "[segments]")
     // Short inserts between 120 ms vowels that the short-gap merge (<= 60 ms) can reach (task 6.7 fix
     // round 1; zero tolerance since task 6.8, design #1):
     // (a) a 40 ms white breath at -45 dBFS: no Voiced/Creak in its interior (5 / 10 ms margins);
-    // (b) a voiceless stop: 30 ms closure, 12 ms release burst (> 2 kHz, peak 0.1 and a loud 0.3),
-    // 20 ms formant aspiration at -30 dBFS: no Voiced/Creak in the release burst (152-162 ms) nor in the
-    // aspiration interior (167-177 ms); the silent closure may be merged. Grid of
-    // segments_fast_delivery_guards with three seeds (54 cases; 108 stops). Before task 6.8 the fry tests
-    // took closure + burst for creak: the closure (bridged into activity) pulls the run median to ~0, and
-    // the burst plus the neighbouring vowels' edge pulses read as a 20-60 Hz pulse train (7 of 36 at peak
-    // 0.1 via the fallback, the loud burst also via the strict test). Until task 6.8 fix round 1 the
-    // aspiration interior was voiced in 108 of 108: refinement fitted the vowel boundary across the
-    // burst, whose high-band step dominated the fit and put the boundary at the burst; the fit now
-    // starts after a detected release burst (see refineBoundary). The short formant "h" residues
-    // (segments_short_h_guard) remain parked at their base levels.
+    // (b) a voiceless stop of exactly this shape: 30 ms closure (digital silence), 12 ms release burst
+    // (white noise high-passed at 2 kHz, peak 0.1 or 0.3), 20 ms formant aspiration at -30 or -35 dBFS:
+    // no Voiced/Creak in the release burst (152-162 ms) nor in the aspiration interior (167-177 ms); the
+    // silent closure may be merged. Grid of segments_fast_delivery_guards (rates x f0 110/150/220 x
+    // jitter 0/3 %) with three seeds: 54 breaths, 216 stops.
+    // History: before task 6.8 the fry tests took closure + burst for creak (the closure pulls the run
+    // median to ~0; burst plus the vowels' edge pulses read as a 20-60 Hz pulse train). Until task 6.8
+    // fix round 1 the aspiration interior was voiced in 108 of 108 (-30 dBFS): refinement fitted the
+    // vowel boundary across the burst, whose high-band step dominated the fit; the fit now starts after
+    // a detected release burst (refineBoundary: high-band run <= 25 ms rising >= 10 dB out of the block
+    // before it).
+    // KNOWN LIMITATION (task 6.8 fix round 2, carried to the Task 9 corpus checks; not pinned): only the
+    // shape above is guaranteed. A diagnostic sweep over the same grid x closure 20/30/50 ms x burst
+    // 8/12/20 ms x burst peak 0.05/0.1/0.3 x aspiration -25/-35 dBFS (2916 cases) still voices the
+    // aspiration interior in 1460 and the burst interior in 32. Aspiration residue by factor:
+    //   burst 20 ms: 963 of 972 (every closure; the burst-anchored fit does not engage);
+    //   closure 20 ms: 748 of 972 (burst 8 ms 256/324, 12 ms 177/324, 20 ms 315/324);
+    //   closure 30/50 ms with burst 8/12 ms: 64 of 1296 (30 ms: 8 ms 36/324, 12 ms 10/324), mostly at
+    //   burst peak 0.05 or aspiration -25 dBFS (30 ms/12 ms/-25 dBFS: 6/2/2 of 54 at peak 0.05/0.1/0.3,
+    //   mostly f0 110);
+    //   level and f0 barely matter overall (-25 dBFS 719, -35 dBFS 741 of 1458; f0 110/150/220:
+    //   523/414/523 of 972).
+    // Burst-interior residue: all 32 at burst peak 0.05, 29 of them burst 8 ms, 30 of them closure 30 ms.
+    // The short formant "h" residues (segments_short_h_guard) remain parked at their base levels.
     int breathFails = 0, stopFails = 0, aspFails = 0;
     const auto shiftableCls = [](SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; };
     for (double sr : kRates)
@@ -861,20 +874,21 @@ TEST_CASE("segments_short_inserts_guard_fast", "[segments]")
                         CHECK(ok);
                     }
                     for (double burstPeak : {0.1, 0.3})
+                        for (double aspDb : {-30.0, -35.0})
                     {
                         const auto stop = sig::concat({sig::silence(0.03, sr), sig::noiseBurst(0.012, sr, burstPeak, 60u + seed, 2000.0),
-                                                       formantNoise(0.02, sr, 70u + seed, kFormants, -30.0)});
+                                                       formantNoise(0.02, sr, 70u + seed, kFormants, aspDb)});
                         const auto segs = run(stop);
                         const bool ok = allIn(segs, sr, 0.152, 0.162, [&](SegmentClass c) { return !shiftableCls(c); });
                         stopFails += ok ? 0 : 1;
                         const bool aspOk = allIn(segs, sr, 0.167, 0.177, [&](SegmentClass c) { return !shiftableCls(c); });
                         aspFails += aspOk ? 0 : 1;
-                        CAPTURE(burstPeak, describe(segs, sr));
+                        CAPTURE(burstPeak, aspDb, describe(segs, sr));
                         CHECK(ok);
                         CHECK(aspOk);
                     }
                 }
     metric("short_inserts breathFails (of 54)", 0.0, breathFails);
-    metric("short_inserts stopFails (of 108)", 0.0, stopFails);
-    metric("short_inserts aspirationFails (of 108)", 0.0, aspFails);
+    metric("short_inserts stopFails (of 216)", 0.0, stopFails);
+    metric("short_inserts aspirationFails (of 216)", 0.0, aspFails);
 }

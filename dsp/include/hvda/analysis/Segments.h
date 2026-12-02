@@ -74,8 +74,11 @@ using SampleFetch = std::function<void(int64_t localIndex, size_t count, float* 
 ///    segment between shiftable neighbours is widened instead (a consonant is never shifted);
 /// 5. every boundary is re-placed at ~1 ms resolution by a two-level least-squares fit of energy and
 ///    high-frequency fraction around it (for an aperiodic-to-shiftable boundary the fit starts after a
-///    stop's release burst, a short high-band run rising out of a quieter block, so the burst does not
-///    pull the boundary back over the aspiration); Breath/Unvoiced then grow 1 ms into shiftable neighbours.
+///    stop's release burst, a high-band run <= 25 ms rising >= 10 dB out of the block before it, so the
+///    burst does not pull the boundary back over the aspiration); Breath/Unvoiced then grow 1 ms into
+///    shiftable neighbours. Guaranteed (pinned) only for a 30 ms closure, 12 ms burst (peak 0.1-0.3) and
+///    -30/-35 dBFS aspiration; with a 20 ms burst or a 20 ms closure the aspiration is usually still
+///    voiced (known limitation, see segments_short_inserts_guard_fast; carried to Task 9 corpus checks).
 ///
 /// Arguments mirror trackPitch: `mono[0]` / fetch(0) is source sample `startSample` (a multiple of the
 /// track's hop, else std::invalid_argument); `rangeStart`, `rangeEnd` are local indices (rangeEnd = -1
