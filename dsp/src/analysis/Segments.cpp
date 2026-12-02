@@ -87,6 +87,18 @@ constexpr double kMergeMaxHf = 0.20;
 constexpr double kMergeNacf = 0.5;
 /// ...and no frame is louder than the louder neighbour by more than this (a burst).
 constexpr double kMergeBurstDb = 3.0;
+/// Quiet dips (task 6.8, design #1): a frame at least this far below the voice it would belong to (the
+/// loudest tracked-voiced frame within kDipReachSec, or the run edge it is grown from) must show its
+/// periodicity chunk by chunk (lowest aligned chunk >= kNacfVoiced) in the voicing re-check, the
+/// run-edge extension and the short-gap merge (against the quieter neighbour), and counts as quiet in
+/// recoverPeriodic (no candidate jumps, no rough-voice path,
+/// no bridging, within kRecoverQuietFrac of the edge f0). The pooled and single-lag measures over a
+/// 15-23 ms window are carried by the loud neighbouring periods it reaches, and a formant-coloured "h"
+/// or aspiration (narrowband: few independent samples per window) reads 0.5-0.8 on them by itself:
+/// short "h" 10-20 dB under 220 Hz vowels stayed tracked-voiced, frames centred 5-10 ms inside one
+/// were extended or recovered, and a 45 ms "h" 7-9 dB under 110 Hz vowels was merged whole. Quieter voiced consonants (nasals) are periodic in every chunk.
+constexpr double kDipDb = 6.0;
+constexpr double kDipReachSec = 0.040;
 /// Lowpass settling pre-roll before each NACF window (a 3 kHz 2-pole settles in well under 1 ms).
 constexpr double kNacfPrerollSec = 0.003;
 /// NACF window: at least 15 ms (a few periods at normal f0), at least 2.5 periods at low f0.
@@ -171,6 +183,13 @@ constexpr double kBreathHystDb = 3.0;
 constexpr double kRefineRadiusSec = 0.030;
 /// ...fitting the two-level model over the search span plus this much context each side.
 constexpr double kFitPadSec = 0.020;
+/// Refinement never shrinks an aperiodic segment (task 6.8, design #1): an aperiodic|shiftable
+/// boundary only moves into the shiftable side. The two-level fit has no evidence against a consonant
+/// when the consonant and the voice share level and spectrum (a loud formant-coloured "h": the best
+/// split wandered up to 20 ms into it) or when a third level lies inside the fit span (burst +
+/// aspiration: the burst edge dominates and the split hugged the search limit, 9 ms into the
+/// aspiration). Frame-level voicing decides where shifting may start; refinement may only take more
+/// out of it.
 /// After refinement, aperiodic segments grow this far into shiftable neighbours: one micro-block, the
 /// refinement's resolution, so no consonant edge is left inside a shifted segment.
 constexpr double kConsonantGuardSec = 0.001;
@@ -573,6 +592,25 @@ private:
         // edge any length (blurred onsets and offsets), inside a run at least kMinHoleSec (a single low
         // frame is not a consonant).
         const auto minHole = static_cast<size_t>(std::max(1L, std::lround(kMinHoleSec * sr_ / static_cast<double>(hop_))));
+        // A quiet dip inside a tracked run (kDipDb) is periodic only if every aligned chunk is.
+        const auto dipReach = static_cast<int64_t>(std::lround(kDipReachSec * sr_ / static_cast<double>(hop_)));
+        for (size_t f = 0; f < F; ++f)
+        {
+            if (lab_[f] != kVoi || r[f] < kNacfVoiced)
+                continue;
+            double loud = -200.0;
+            for (int64_t q = std::max<int64_t>(0, static_cast<int64_t>(f) - dipReach);
+                 q <= std::min<int64_t>(static_cast<int64_t>(F) - 1, static_cast<int64_t>(f) + dipReach); ++q)
+                if (lab_[static_cast<size_t>(q)] == kVoi)
+                    loud = std::max(loud, frameDb_[static_cast<size_t>(q)]);
+            if (frameDb_[f] <= loud - kDipDb)
+            {
+                double lowest = 0.0;
+                nacf(f, hz_[f], true, &lowest);
+                if (lowest < kNacfVoiced)
+                    r[f] = lowest;
+            }
+        }
         for (size_t f = 0; f < F;)
         {
             if (lab_[f] != kVoi || r[f] >= kNacfVoiced)
@@ -618,6 +656,13 @@ private:
                 const double rr = nacf(f, hz, false);
                 if (rr < kNacfVoiced)
                     break;
+                if (frameDb_[f] <= frameDb_[from] - kDipDb) // quiet dip: every chunk must be periodic
+                {
+                    double lowest = 0.0;
+                    nacf(f, hz, true, &lowest);
+                    if (lowest < kNacfVoiced)
+                        break;
+                }
                 lab_[f] = kVoi;
                 hz_[f] = hz;
                 conf_[f] = rr;
@@ -647,9 +692,10 @@ private:
     /// pooled NACF must reach kRecoverPooled). Rough or dark voice passes instead with a pooled NACF of
     /// kRecoverRoughPooled when it is Breath level or louder, has no high-band noise and the tracker's
     /// confident rejected candidate continues the f0; up to kRecoverBridgeSec of voice-like frames
-    /// failing both may be bridged to a passing frame. Frames quieter than Breath must stay within
-    /// kRecoverQuietFrac of the run edge's f0 (a mains hum under a breath is periodic but not the
-    /// voice). Noise, sibilants, bursts and breaths fail these tests, so they stay unshifted (#1); the
+    /// failing both may be bridged to a passing frame. Frames quieter than Breath or kDipDb below the
+    /// run edge (quiet dips) take neither the candidate nor the rough path nor a bridge and must stay
+    /// within kRecoverQuietFrac of the run edge's f0 (a mains hum under a breath is periodic but not
+    /// the voice; a short "h" under the vowel is narrowband enough to pass the pooled tests). Noise, sibilants, bursts and breaths fail these tests, so they stay unshifted (#1); the
     /// guards are segments_fast_delivery_guards, segments_guards_low_voice and the "h" regression gate.
     void recoverPeriodic()
     {
@@ -669,12 +715,14 @@ private:
             f = g;
         }
         // One frame's test at running f0 `hz`: on success returns true with the frame's measured f0.
+        double edgeDb = 0.0; // level of the run edge the current walk started from
+        const auto dip = [&](size_t f) { return frameDb_[f] < kBreathMaxDb || frameDb_[f] <= edgeDb - kDipDb; };
         auto passes = [&](size_t f, double hz, double edgeHz, double& newHz, double& conf) {
             // A silent frame (bridged into activity, e.g. a stop closure) is never voice, however
             // periodic the neighbouring vowel inside its NACF window looks.
             if (frameDb_[f] < kSilenceOffDb)
                 return false;
-            const bool quiet = frameDb_[f] < kBreathMaxDb;
+            const bool quiet = dip(f); // Breath level, or a quiet dip below the run edge (kDipDb)
             double cands[4] = {hz, 0.0, 0.0, 0.0};
             int nc = 1;
             bool candAgrees = false;
@@ -714,6 +762,7 @@ private:
         const auto reach = static_cast<int64_t>(std::lround(kRecoverReachSec * sr_ / static_cast<double>(hop_)));
         auto walk = [&](size_t from, int dir) {
             const double edgeHz = hz_[from];
+            edgeDb = frameDb_[from];
             double hz = edgeHz;
             const auto usable = [&](int64_t fi) {
                 return fi >= 0 && fi < static_cast<int64_t>(F) && active_[static_cast<size_t>(fi)] && lab_[static_cast<size_t>(fi)] == kAper;
@@ -737,7 +786,7 @@ private:
                 {
                     const int64_t gi = fi + dir * (k - 1);
                     const auto g = static_cast<size_t>(gi);
-                    if (!usable(gi) || frameDb_[g] < kBreathMaxDb || hfFraction(g) >= kMergeMaxHf || nacf(g, hz, true) < kMergeNacf)
+                    if (!usable(gi) || dip(g) || hfFraction(g) >= kMergeMaxHf || nacf(g, hz, true) < kMergeNacf)
                         break;
                     if (usable(fi + dir * k) && within(fi + dir * k) && passes(static_cast<size_t>(fi + dir * k), hz, edgeHz, newHz, conf))
                         land = fi + dir * k;
@@ -827,7 +876,10 @@ private:
                     continue;
                 const double u = (static_cast<double>(i - f) + 1.0) / (static_cast<double>(g - f) + 1.0);
                 const double hz = hzA * std::pow(hzB / hzA, u);
-                ok = nacf(i, hz, true) >= kMergeNacf;
+                double lowest = 0.0;
+                ok = nacf(i, hz, true, &lowest) >= kMergeNacf;
+                if (ok && frameDb_[i] <= std::min(left, right) - kDipDb) // quiet dip: every chunk periodic
+                    ok = lowest >= kNacfVoiced;
             }
             if (ok)
                 for (size_t i = f; i < g; ++i)
@@ -1308,6 +1360,10 @@ private:
                 bestPos = pos;
             }
         }
+        if (aperiodic(L.cls) && shiftable(R.cls))
+            bestPos = std::max(bestPos, b);
+        else if (shiftable(L.cls) && aperiodic(R.cls))
+            bestPos = std::min(bestPos, b);
         L.end = bestPos;
         R.start = bestPos;
     }
