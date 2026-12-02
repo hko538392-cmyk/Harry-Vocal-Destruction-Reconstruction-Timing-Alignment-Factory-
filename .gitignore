@@ -8,3 +8,4 @@ tools/spike/out/
 *.aiff
 .superpowers/
 .DS_Store
+tools/spike/preview_inputs.local.txt

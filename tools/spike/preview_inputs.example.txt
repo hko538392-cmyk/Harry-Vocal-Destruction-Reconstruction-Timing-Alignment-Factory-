@@ -1,0 +1,3 @@
+# One absolute WAV path per line; '#' starts a comment. Copy to preview_inputs.local.txt (git-ignored).
+/path/to/vocal_stem_one.wav
+/path/to/vocal_stem_two.wav
