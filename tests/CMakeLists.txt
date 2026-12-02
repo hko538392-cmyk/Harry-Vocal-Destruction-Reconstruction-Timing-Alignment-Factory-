@@ -2,7 +2,7 @@ add_library(hvda_test_support STATIC support/Signals.cpp)
 target_include_directories(hvda_test_support PUBLIC support)
 target_link_libraries(hvda_test_support PUBLIC hvda_dsp)
 
-add_executable(hvda_tests smoke_test.cpp io/wav_test.cpp analysis/pitch_track_test.cpp analysis/segments_test.cpp analysis/pitch_marks_test.cpp engine/grain_engine_test.cpp engine/formant_test.cpp corpus/real_voice_test.cpp)
+add_executable(hvda_tests smoke_test.cpp io/wav_test.cpp analysis/pitch_track_test.cpp analysis/segments_test.cpp analysis/pitch_marks_test.cpp engine/grain_engine_test.cpp engine/formant_test.cpp corpus/real_voice_test.cpp align/dtw_spike_test.cpp)
 target_link_libraries(hvda_tests PRIVATE hvda_test_support Catch2::Catch2WithMain)
 # Corpus tests read tests/corpus.local.json (git-ignored) and SKIP when it is absent.
 target_compile_definitions(hvda_tests PRIVATE HVDA_TESTS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
