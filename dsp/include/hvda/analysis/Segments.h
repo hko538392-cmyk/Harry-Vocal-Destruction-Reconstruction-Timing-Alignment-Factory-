@@ -59,11 +59,7 @@ using SampleFetch = std::function<void(int64_t localIndex, size_t count, float* 
 ///    candidate continues the f0, the pooled measure is), bridging at most 10 ms of voice-like frames;
 ///    a gap of at most 60 ms left between two voiced runs is merged when it has no high-band noise, no
 ///    burst, and every frame is periodic at the neighbours' f0 (NACF >= 0.5) or silent (task 6.7: such
-///    gaps stayed at the original pitch between shifted syllables); a frame 6 dB or more below the voice
-///    it would join (a quiet dip: a short "h" or aspiration is narrowband and reads periodic on the
-///    pooled and single-lag measures) must be periodic in every aligned chunk in the re-check, the
-///    extension and the merge, and is quiet for the recovery (task 6.8); voiced frames below 60 Hz are
-///    Creak;
+///    gaps stayed at the original pitch between shifted syllables); voiced frames below 60 Hz are Creak;
 /// 3. (judged on the voicing as it stood before the outward growth and the gap merge, so recovered
 ///    onsets never change which runs and stretches the fry tests see; the stretch test must pass on
 ///    both labelings) each remaining aperiodic run touching voiced audio that is a sub-60 Hz pulse
@@ -77,9 +73,7 @@ using SampleFetch = std::function<void(int64_t localIndex, size_t count, float* 
 /// 4. segments shorter than 20 ms are absorbed into a neighbour, except that a short aperiodic
 ///    segment between shiftable neighbours is widened instead (a consonant is never shifted);
 /// 5. every boundary is re-placed at ~1 ms resolution by a two-level least-squares fit of energy and
-///    high-frequency fraction around it, except that a Breath/Unvoiced segment is never shrunk (the fit
-///    has no evidence against a consonant as loud and as coloured as the voice; task 6.8);
-///    Breath/Unvoiced then grow 1 ms into shiftable neighbours.
+///    high-frequency fraction around it; Breath/Unvoiced then grow 1 ms into shiftable neighbours.
 ///
 /// Arguments mirror trackPitch: `mono[0]` / fetch(0) is source sample `startSample` (a multiple of the
 /// track's hop, else std::invalid_argument); `rangeStart`, `rangeEnd` are local indices (rangeEnd = -1
