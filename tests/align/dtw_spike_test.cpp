@@ -39,15 +39,27 @@ void metric(const std::string& label, double sr, double value)
 }
 
 /// One syllable: [gap silence][breath + 60 ms silence][unvoiced consonant][vowel]; zero lengths are skipped.
+/// The content defaults depend only on the syllable index (consonant seed 1 + i, vowel colour i % 3,
+/// unity gain), so two takes built from the same list differ only in timing; seed / fScale / gainDb
+/// override them for a non-identical dub. A silent syllable is rendered as silence of the same length.
 struct Syl
 {
     double gap = 0.0, breath = 0.0, cons = 0.0, vowel = 0.15, f0 = 220.0;
+    uint32_t seed = 0;   ///< consonant noise seed (0: 1 + index)
+    double fScale = 1.0; ///< F1 and F2 multiplier
+    double gainDb = 0.0; ///< level of consonant and vowel
+    double attack = 0.0; ///< raised-cosine fade-in of the vowel, seconds (onset truth = vowel start)
+    bool silent = false;
 };
+
+/// Syllables followed by a gap at least this long end a phrase (their vowel end is a release).
+constexpr double kPhraseGapSec = 0.15;
 
 struct Take
 {
     AudioBuffer buf;
-    std::vector<int64_t> onsets; ///< exact vowel start samples (construction truth)
+    std::vector<int64_t> onsets; ///< exact vowel start samples (construction truth; -1 for a silent syllable)
+    std::vector<int64_t> ends;   ///< exact vowel end samples (-1 for a silent syllable)
     std::vector<Segment> segs;
 };
 
@@ -62,8 +74,6 @@ AudioBuffer scaledTo(AudioBuffer b, double rms)
     return b;
 }
 
-/// Consonants, breaths and vowel colours depend only on the syllable index, so the guide and the dub
-/// share their content and differ only in timing.
 Take build(double sr, double lead, const std::vector<Syl>& syls, double tail = 0.3)
 {
     Take t;
@@ -72,6 +82,19 @@ Take build(double sr, double lead, const std::vector<Syl>& syls, double tail = 0
     for (size_t i = 0; i < syls.size(); ++i)
     {
         const Syl& s = syls[i];
+        if (s.silent)
+        {
+            append(sig::silence(s.gap + (s.breath > 0.0 ? s.breath + 0.06 : 0.0) + s.cons + s.vowel, sr));
+            t.onsets.push_back(-1);
+            t.ends.push_back(-1);
+            continue;
+        }
+        const float g = static_cast<float>(std::pow(10.0, s.gainDb / 20.0));
+        auto gained = [g](AudioBuffer b) {
+            for (float& v : b.data[0])
+                v *= g;
+            return b;
+        };
         if (s.gap > 0.0)
             append(sig::silence(s.gap, sr));
         if (s.breath > 0.0)
@@ -80,9 +103,17 @@ Take build(double sr, double lead, const std::vector<Syl>& syls, double tail = 0
             append(sig::silence(0.06, sr));
         }
         if (s.cons > 0.0)
-            append(sig::noiseBurst(s.cons, sr, 0.3, 1u + static_cast<uint32_t>(i), 4000.0));
+            append(gained(sig::noiseBurst(s.cons, sr, 0.3, s.seed ? s.seed : 1u + static_cast<uint32_t>(i), 4000.0)));
         t.onsets.push_back(static_cast<int64_t>(t.buf.frames()));
-        append(sig::vowel(s.f0, kVowels[i % kVowels.size()], s.vowel, sr));
+        auto f = kVowels[i % kVowels.size()];
+        f[0] *= s.fScale;
+        f[1] *= s.fScale;
+        auto v = gained(sig::vowel(s.f0, f, s.vowel, sr));
+        const auto na = static_cast<size_t>(std::llround(s.attack * sr));
+        for (size_t k = 0; k < na && k < v.frames(); ++k)
+            v.data[0][k] *= static_cast<float>(0.5 - 0.5 * std::cos(kPi * static_cast<double>(k) / static_cast<double>(na)));
+        append(v);
+        t.ends.push_back(static_cast<int64_t>(t.buf.frames()));
     }
     append(sig::silence(tail, sr));
     const float* x = t.buf.data[0].data();
@@ -91,15 +122,43 @@ Take build(double sr, double lead, const std::vector<Syl>& syls, double tail = 0
     return t;
 }
 
-/// The dub: same syllables with vowel onsets moved by deltas[i] seconds. Consonants and gaps keep their
-/// length; the vowel before each onset absorbs the change (a rigid-consonant time warp).
+/// The dub: same syllables with vowel onsets moved by deltas[i] seconds. Consonants keep their length.
+/// Inside a phrase the vowel before each onset absorbs the change (a rigid-consonant time warp); at a
+/// phrase boundary (gap >= kPhraseGapSec) the gap absorbs it, so the phrase-final vowel keeps its length
+/// and its release moves with its own onset (as a singer's would).
 std::vector<Syl> warped(const std::vector<Syl>& syls, const std::vector<double>& deltas, double& lead)
 {
     std::vector<Syl> d = syls;
     lead += deltas[0];
     for (size_t i = 0; i + 1 < d.size(); ++i)
-        d[i].vowel += deltas[i + 1] - deltas[i];
+    {
+        if (syls[i + 1].gap >= kPhraseGapSec)
+            d[i + 1].gap += deltas[i + 1] - deltas[i];
+        else
+            d[i].vowel += deltas[i + 1] - deltas[i];
+    }
     return d;
+}
+
+/// A non-identical dub of the same syllables: its own consonant noise, F1/F2 shifted 10-15 %, f0 up
+/// 1-3 semitones (varying per syllable), the level 3-6 dB off (varying per syllable) and a vowel attack
+/// of 0-15 ms (varying per syllable; the guide's is 5 ms where the fixture sets guideAttack), so the
+/// classifier's onset latency differs between the takes.
+std::vector<Syl> otherSinger(std::vector<Syl> syls)
+{
+    const double attack[5] = {0.0, 0.015, 0.008, 0.012, 0.003};
+    const double fScale[6] = {0.87, 1.12, 0.90, 1.15, 0.88, 1.13};
+    const double semis[7] = {1.0, 2.5, 1.5, 3.0, 2.0, 1.2, 2.8};
+    const double gain[7] = {-3.0, 4.0, -6.0, 5.0, -4.0, 3.0, 6.0};
+    for (size_t i = 0; i < syls.size(); ++i)
+    {
+        syls[i].seed = 1000u + static_cast<uint32_t>(i);
+        syls[i].fScale = fScale[i % 6];
+        syls[i].f0 *= std::pow(2.0, semis[i % 7] / 12.0);
+        syls[i].gainDb = gain[i % 7];
+        syls[i].attack = attack[i % 5];
+    }
+    return syls;
 }
 
 struct Pair
@@ -107,11 +166,13 @@ struct Pair
     Take guide, dub;
 };
 
-Pair makePair(double sr, const std::vector<Syl>& syls, const std::vector<double>& deltas, double lead = 0.3)
+/// dubSyls defaults to syls (identical content); pass otherSinger(syls) etc. for a different dub.
+Pair makePair(double sr, const std::vector<Syl>& syls, const std::vector<double>& deltas, double lead = 0.3,
+              const std::vector<Syl>* dubSyls = nullptr, double tail = 0.3)
 {
     double dubLead = lead;
-    const auto dubSyls = warped(syls, deltas, dubLead);
-    return {build(sr, lead, syls), build(sr, dubLead, dubSyls)};
+    const auto d = warped(dubSyls ? *dubSyls : syls, deltas, dubLead);
+    return {build(sr, lead, syls, tail), build(sr, dubLead, d, tail)};
 }
 
 struct Result
@@ -145,7 +206,7 @@ void checkOnsets(const Result& r, const Pair& p, const std::string& label, doubl
     int n = 0;
     for (size_t i = 0; i < p.dub.onsets.size(); ++i)
     {
-        if (i == skip)
+        if (i == skip || p.dub.onsets[i] < 0 || p.guide.onsets[i] < 0)
             continue;
         const double e = onsetErrMs(r.map, p, i);
         CAPTURE(label, sr, i, e);
@@ -170,6 +231,56 @@ void checkMonotonic(const TimeMap& m)
 }
 
 bool shiftable(SegmentClass c) { return c == SegmentClass::Voiced || c == SegmentClass::Creak; }
+
+/// Every knot interval inside a shiftable (Voiced/Creak) run of the dub has a slope in [0.5, 2] (the
+/// header's warp limits; 1 % slack for integer rounding of the knots).
+void checkSlopes(const TimeMap& m, const std::vector<Segment>& segs)
+{
+    std::vector<std::pair<int64_t, int64_t>> runs; // shiftable runs
+    for (const auto& s : segs)
+    {
+        if (!shiftable(s.cls))
+            continue;
+        if (!runs.empty() && runs.back().second == s.start)
+            runs.back().second = s.end;
+        else
+            runs.emplace_back(s.start, s.end);
+    }
+    for (size_t i = 1; i < m.srcToOut.size(); ++i)
+    {
+        const auto& a = m.srcToOut[i - 1];
+        const auto& b = m.srcToOut[i];
+        for (const auto& r : runs)
+            if (a.first >= r.first && b.first <= r.second)
+            {
+                const double slope = static_cast<double>(b.second - a.second) / static_cast<double>(b.first - a.first);
+                CAPTURE(a.first, b.first, slope);
+                CHECK(slope >= 0.5 * 0.99);
+                CHECK(slope <= 2.0 * 1.01);
+            }
+    }
+}
+
+/// Phrase-end (release) error: out(dub vowel end) - guide vowel end, for each phrase-final syllable (the
+/// last one, or one followed by a gap >= kPhraseGapSec in the guide). Checks |error| <= maxMs.
+void checkReleases(const TimeMap& m, const Pair& p, const std::vector<Syl>& guideSyls, const std::string& label,
+                   double maxMs)
+{
+    const double sr = p.guide.buf.sampleRate;
+    double mx = 0.0;
+    for (size_t i = 0; i < guideSyls.size(); ++i)
+    {
+        const bool final = i + 1 == guideSyls.size() || guideSyls[i + 1].gap >= kPhraseGapSec;
+        if (!final || p.guide.ends[i] < 0 || p.dub.ends[i] < 0)
+            continue;
+        const double e = 1000.0 * (m.outAtExact(static_cast<double>(p.dub.ends[i])) - static_cast<double>(p.guide.ends[i])) / sr;
+        CAPTURE(label, i, e);
+        CHECK(std::fabs(e) <= maxMs);
+        metric(label + " release err ms (syl " + std::to_string(i) + ")", sr, e);
+        mx = std::max(mx, std::fabs(e));
+    }
+    metric(label + " release err max ms", sr, mx);
+}
 
 /// Slope exactly 1 across every rigid (Silence/Breath/Unvoiced) dub segment: the same offset at its
 /// start, its end and at every knot inside it.
@@ -226,6 +337,14 @@ std::vector<double> smoothWarp(double sr, const std::vector<Syl>& syls, double a
     return d;
 }
 
+/// The guide's own vowel attack for the non-identical fixtures (5 ms everywhere).
+std::vector<Syl> guideAttack(std::vector<Syl> syls)
+{
+    for (auto& y : syls)
+        y.attack = 0.005;
+    return syls;
+}
+
 std::vector<double> ms(std::initializer_list<double> v)
 {
     std::vector<double> o;
@@ -243,6 +362,7 @@ TEST_CASE("dtw_identity_guard", "[align]")
     const Result r = align(p, 25);
     CHECK(r.st.globalOffset == 0);
     checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
     for (const auto& k : r.map.srcToOut)
         CHECK(k.first == k.second);
     for (size_t i = 0; i < p.dub.onsets.size(); ++i)
@@ -259,6 +379,8 @@ TEST_CASE("dtw_recovers_known_warp", "[align]")
         const Pair p = makePair(sr, syls, smoothWarp(sr, syls));
         const Result r = align(p, 50);
         checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
+        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "known_warp", 5.0);
         checkCost(r.st, sr, "known_warp");
@@ -278,6 +400,8 @@ TEST_CASE("dtw_respects_tolerance", "[align]")
         CHECK(std::llabs(r.st.globalOffset) <= static_cast<int64_t>(0.001 * sr));
         const double tolS = 0.025 * sr;
         checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
+        checkSlopes(r.map, p.dub.segs);
         double worst = 0.0;
         for (int64_t x = 0; x < static_cast<int64_t>(p.dub.buf.frames()); x += 48)
             worst = std::max(worst, std::fabs(r.map.outAtExact(static_cast<double>(x)) - static_cast<double>(x) -
@@ -310,6 +434,8 @@ TEST_CASE("dtw_respects_tolerance", "[align]")
         metric("tolerance global offset ms", sr, 1000.0 * static_cast<double>(r.st.globalOffset) / sr);
         CHECK(std::fabs(static_cast<double>(r.st.globalOffset) + 0.060 * sr) <= 0.010 * sr);
         checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
+        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "tolerance_global", 5.0);
     }
@@ -334,6 +460,7 @@ TEST_CASE("dtw_hard_anchor_exact", "[align]")
         CHECK(r.map.outAtExact(static_cast<double>(a.first)) == static_cast<double>(a.second));
     }
     checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
     checkRigid(r.map, p.dub.segs);
     checkCost(r.st, sr, "anchor");
     // Anchors pin the map without breaking the alignment elsewhere (the path passes through them).
@@ -393,6 +520,8 @@ TEST_CASE("dtw_fast_rap", "[align]")
         const Pair p = makePair(sr, syls, ms({0, 30, 0, -30, 0, 30, 15, -15, -30, 0}));
         const Result r = align(p, 40);
         checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
+        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "fast_rap", 5.0);
         checkCost(r.st, sr, "fast_rap");
@@ -402,20 +531,32 @@ TEST_CASE("dtw_fast_rap", "[align]")
 TEST_CASE("dtw_noise_only_no_warp", "[align]")
 {
     const double sr = 48000.0;
-    SECTION("noise-only takes: a pure translation (no voiced content to warp)")
+    // Noise never drives warping: with no voiced content the map is the identity, also when the dub's
+    // burst sits 30 ms later than the guide's (the global offset comes from voiced content only).
+    for (double dubLateSec : {0.0, 0.030})
     {
-        Pair p;
-        for (Take* t : {&p.guide, &p.dub})
+        DYNAMIC_SECTION("noise-only takes, dub burst " << dubLateSec * 1000.0 << " ms late: identity map")
         {
-            t->buf = sig::concat({sig::silence(0.3, sr), sig::noiseBurst(1.0, sr, 0.3, t == &p.guide ? 11u : 12u, 4000.0),
-                                  sig::silence(0.3, sr)});
-            const auto track = hvda::trackPitch(t->buf.data[0].data(), t->buf.frames(), sr);
-            t->segs = hvda::classifySegments(t->buf.data[0].data(), t->buf.frames(), sr, track);
+            Pair p;
+            for (Take* t : {&p.guide, &p.dub})
+            {
+                const double lead = 0.3 + (t == &p.dub ? dubLateSec : 0.0);
+                t->buf = sig::concat({sig::silence(lead, sr), sig::noiseBurst(1.0, sr, 0.3, t == &p.guide ? 11u : 12u, 4000.0),
+                                      sig::silence(0.6 - lead, sr)});
+                const auto track = hvda::trackPitch(t->buf.data[0].data(), t->buf.frames(), sr);
+                t->segs = hvda::classifySegments(t->buf.data[0].data(), t->buf.frames(), sr, track);
+            }
+            const Result r = align(p, 25);
+            REQUIRE(!r.map.srcToOut.empty());
+            checkMonotonic(r.map);
+            checkRigid(r.map, p.dub.segs);
+            CHECK(r.st.globalOffset == 0);
+            int64_t bad = 0;
+            for (int64_t x = 0; x <= static_cast<int64_t>(p.dub.buf.frames()); x += 7)
+                if (r.map.outAtExact(static_cast<double>(x)) != static_cast<double>(x))
+                    ++bad;
+            CHECK(bad == 0);
         }
-        const Result r = align(p, 25);
-        CHECK(r.st.globalOffset == 0);
-        for (const auto& k : r.map.srcToOut)
-            CHECK(k.second - k.first == 0);
     }
     SECTION("a long noise region between voice stays rigid; the voice after it aligns")
     {
@@ -424,6 +565,8 @@ TEST_CASE("dtw_noise_only_no_warp", "[align]")
         const Pair p = makePair(sr, syls, ms({0, 15, -10}));
         const Result r = align(p, 25);
         checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
+        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "noise_region", 5.0);
     }
@@ -438,6 +581,8 @@ TEST_CASE("dtw_low_high_f0", "[align]")
         const Pair p = makePair(sr, syls, ms({0, 20, -10, -20, 10, 20, -20, 0}));
         const Result r = align(p, 30);
         checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
+        checkSlopes(r.map, p.dub.segs);
         checkRigid(r.map, p.dub.segs);
         checkOnsets(r, p, "f0_" + std::to_string(static_cast<int>(f0)), 5.0);
     }
@@ -454,6 +599,134 @@ TEST_CASE("dtw_breath_in_dub", "[align]")
     REQUIRE(std::any_of(p.dub.segs.begin(), p.dub.segs.end(), [](const Segment& s) { return s.cls == SegmentClass::Breath; }));
     const Result r = align(p, 25);
     checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
     checkRigid(r.map, p.dub.segs);
     checkOnsets(r, p, "breath", 5.0);
+    // Phrase 1's release: its vowel absorbs the 20 ms (silence and breath are rigid), so the release
+    // lands 20 ms late; bounded by the tolerance.
+    checkReleases(r.map, p, gs, "breath", 25.0);
+}
+
+TEST_CASE("dtw_non_identical_dub", "[align]")
+{
+    // A different take: own consonant noise, F1/F2 10-15 % off, f0 1-3 st up, level 3-6 dB off.
+    for (double sr : {44100.0, 48000.0})
+    {
+        DYNAMIC_SECTION("smooth +/-40 ms warp, sr " << sr)
+        {
+            const auto syls = guideAttack(phrase());
+            const auto other = otherSinger(syls);
+            const Pair p = makePair(sr, syls, smoothWarp(sr, syls), 0.3, &other);
+            const Result r = align(p, 50);
+            checkMonotonic(r.map);
+            checkSlopes(r.map, p.dub.segs);
+            checkRigid(r.map, p.dub.segs);
+            checkOnsets(r, p, "other_known_warp", 5.0);
+            checkCost(r.st, sr, "other_known_warp");
+        }
+        DYNAMIC_SECTION("fast rap, +/-30 ms jitter, sr " << sr)
+        {
+            const auto syls = guideAttack(std::vector<Syl>(10, Syl{0.0, 0.0, 0.035, 0.085, 220.0}));
+            const auto other = otherSinger(syls);
+            const Pair p = makePair(sr, syls, ms({0, 30, 0, -30, 0, 30, 15, -15, -30, 0}), 0.3, &other);
+            const Result r = align(p, 40);
+            checkMonotonic(r.map);
+            checkSlopes(r.map, p.dub.segs);
+            checkRigid(r.map, p.dub.segs);
+            checkOnsets(r, p, "other_fast_rap", 5.0);
+            checkCost(r.st, sr, "other_fast_rap");
+        }
+    }
+}
+
+TEST_CASE("dtw_multi_phrase_release", "[align]")
+{
+    // Three phrases of three syllables, 250 ms apart; the dub (a different take) moves each phrase as a
+    // whole (+10, -10, +12 ms) plus +/-5 ms per syllable. Releases are logged against construction truth
+    // and must stay within the tolerance.
+    const double sr = 48000.0;
+    std::vector<Syl> syls;
+    for (int ph = 0; ph < 3; ++ph)
+        for (int k = 0; k < 3; ++k)
+            syls.push_back(Syl{k == 0 && ph > 0 ? 0.25 : 0.03, 0.0, 0.05, 0.15, 220.0});
+    syls = guideAttack(syls);
+    const auto other = otherSinger(syls);
+    const Pair p = makePair(sr, syls, ms({10, 15, 5, -10, -15, -5, 12, 17, 7}), 0.3, &other);
+    const Result r = align(p, 25);
+    checkMonotonic(r.map);
+    checkSlopes(r.map, p.dub.segs);
+    checkRigid(r.map, p.dub.segs);
+    checkOnsets(r, p, "multi_phrase", 5.0);
+    checkCost(r.st, sr, "multi_phrase");
+    checkReleases(r.map, p, syls, "multi_phrase", 25.0);
+}
+
+TEST_CASE("dtw_extra_and_missing_dub_syllable", "[align]")
+{
+    const double sr = 48000.0;
+    const auto syls = guideAttack(std::vector<Syl>(8, Syl{0.06, 0.0, 0.05, 0.20, 220.0}));
+    const auto deltas = ms({0, 10, -10, 5, 0, -5, 10, 0});
+    SECTION("the dub sings an extra syllable the guide does not have")
+    {
+        // A short syllable in the dub only, ending 50 ms before syllable 5's consonant; the guide is
+        // silent there (a silent placeholder keeps the syllable indices aligned).
+        auto g = syls;
+        g[4] = Syl{0.05, 0.0, 0.04, 0.08, 220.0, 0, 1.0, 0.0, 0.005};
+        g[4].silent = true;
+        g[5].gap = 0.05;
+        auto d = otherSinger(g);
+        d[4].silent = false;
+        const Pair p = makePair(sr, g, deltas, 0.3, &d);
+        REQUIRE(p.dub.onsets[4] >= 0);
+        const Result r = align(p, 25);
+        checkMonotonic(r.map);
+        checkSlopes(r.map, p.dub.segs);
+        checkRigid(r.map, p.dub.segs);
+        checkOnsets(r, p, "extra_syllable", 5.0); // syllable 4 has no guide counterpart: skipped
+        checkCost(r.st, sr, "extra_syllable");
+    }
+    SECTION("the dub leaves out a syllable the guide has")
+    {
+        auto d = otherSinger(syls);
+        d[4].silent = true;
+        const Pair p = makePair(sr, syls, deltas, 0.3, &d);
+        const Result r = align(p, 25);
+        checkMonotonic(r.map);
+        checkSlopes(r.map, p.dub.segs);
+        checkRigid(r.map, p.dub.segs);
+        checkOnsets(r, p, "missing_syllable", 5.0);
+        checkCost(r.st, sr, "missing_syllable");
+    }
+}
+
+TEST_CASE("dtw_edge_mid_vowel", "[align]")
+{
+    // A region cut mid-word: the dub starts and ends inside a vowel (no silence at either end), and the
+    // first and last onsets need offsets of opposite sign. The map stays strictly monotonic and inside
+    // the slope limits at both edges.
+    const double sr = 48000.0;
+    for (double edgeVowel : {0.03, 0.05, 0.10})
+    {
+        std::vector<Syl> syls(6, Syl{0.04, 0.0, 0.05, 0.20, 220.0});
+        syls.front() = Syl{0.0, 0.0, 0.0, edgeVowel, 220.0};
+        syls.back().vowel = edgeVowel;
+        syls = guideAttack(syls);
+        syls.front().attack = 0.0; // the region starts mid-vowel
+        const auto other = otherSinger(syls);
+        // amp 45 / tolerance 50: the edge runs' two end offsets can be ~45 ms apart over < 80 ms of
+        // vowel (no interior knots), which only the edge slope clamp keeps monotonic.
+        for (const auto [amp, tol] : {std::pair<double, int>{25.0, 25}, std::pair<double, int>{45.0, 50}})
+            for (double s : {1.0, -1.0})
+        {
+            if (edgeVowel + 0.001 * amp * s < 0.02)
+                continue; // the dub's first vowel would vanish
+            const auto deltas = ms({0, amp * s, 10 * s, -10 * s, -20 * s, -amp * s});
+            const Pair p = makePair(sr, syls, deltas, 0.0, &other, 0.0);
+            CAPTURE(edgeVowel, amp, s);
+            const Result r = align(p, tol);
+            checkMonotonic(r.map);
+            checkSlopes(r.map, p.dub.segs);
+            checkRigid(r.map, p.dub.segs);
+        }
+    }
 }

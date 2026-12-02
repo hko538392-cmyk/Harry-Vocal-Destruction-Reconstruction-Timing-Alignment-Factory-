@@ -613,11 +613,27 @@ TimeMap alignDub(const AudioBuffer& guide, const AudioBuffer& dub, const std::ve
         // Shiftable run: fixed points at its ends (the neighbouring rigid offsets) and at hard anchors,
         // interior knots following the path, clamped to the tolerance and to the slope envelope.
         std::vector<std::pair<int64_t, int64_t>> fixed;
-        fixed.emplace_back(R.a, k > 0 ? off[k - 1] : clampTol(R.a, pathAt(R.a)));
+        // A run touching the buffer edge has one free end (from the path); clamp it against the other
+        // end so the run's slope stays in [kMinSlope, kMaxSlope] (a region cut mid-vowel).
+        const double len = static_cast<double>(R.b - R.a);
+        auto freeEnd = [&](int64_t x, int64_t other, bool isStart) {
+            const double o = static_cast<double>(clampTol(x, pathAt(x)));
+            const double oth = static_cast<double>(other);
+            return isStart ? std::llround(std::clamp(o, oth - (kMaxSlope - 1.0) * len, oth + (1.0 - kMinSlope) * len))
+                           : std::llround(std::clamp(o, oth - (1.0 - kMinSlope) * len, oth + (kMaxSlope - 1.0) * len));
+        };
+        const bool hasPrev = k > 0, hasNext = k + 1 < runs.size();
+        int64_t startOff = hasPrev ? off[k - 1] : clampTol(R.a, pathAt(R.a));
+        int64_t endOff = hasNext ? off[k + 1] : clampTol(R.b, pathAt(R.b));
+        if (!hasPrev && hasNext)
+            startOff = freeEnd(R.a, endOff, true);
+        else if (hasPrev && !hasNext)
+            endOff = freeEnd(R.b, startOff, false);
+        fixed.emplace_back(R.a, startOff);
         for (const auto& a : ref.anchors)
             if (a.first > R.a && a.first < R.b)
                 fixed.emplace_back(a.first, a.second - a.first);
-        fixed.emplace_back(R.b, k + 1 < runs.size() ? off[k + 1] : clampTol(R.b, pathAt(R.b)));
+        fixed.emplace_back(R.b, endOff);
         const auto step = static_cast<int64_t>(std::llround(kInteriorKnotSec * sr));
         for (size_t q = 0; q + 1 < fixed.size(); ++q)
         {
@@ -635,7 +651,10 @@ TimeMap alignDub(const AudioBuffer& guide, const AudioBuffer& dub, const std::ve
                                                                static_cast<double>(x1 - x0);
                 const double dev = pathAt(x) - lin;
                 const double shrunk = std::copysign(std::max(0.0, std::fabs(dev) - kInteriorDeadbandSec * sr), dev);
-                const int64_t o = std::llround(std::clamp(static_cast<double>(clampTol(x, lin + shrunk)), lo, hi));
+                // lo > hi only when the fixed points themselves violate the slope limits (contradicting
+                // hard anchors): fall back to the straight line between them.
+                const int64_t o = lo <= hi ? std::llround(std::clamp(static_cast<double>(clampTol(x, lin + shrunk)), lo, hi))
+                                           : std::llround(lin);
                 push(x, o);
                 xp = xd;
                 op = static_cast<double>(o);
