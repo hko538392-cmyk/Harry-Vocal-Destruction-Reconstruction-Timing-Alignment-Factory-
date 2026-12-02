@@ -42,6 +42,26 @@ Build a premium ($199–399) vocal production plugin for working engineers, prod
 - Fake features: if something isn't at professional quality, it's hidden, not shipped.
 - Licensing that can lock a paying user out (#8).
 
+### 2.1 Bar to beat (Harry, 2026-12-02): surpass VocAlign 7 Pro on every axis, with Melodyne-depth pitch editing
+
+HVDA must beat VocAlign 7 Pro (+ RePitch 2 where Synchro Arts links them) on **every** aspect below, and match or beat Melodyne's note editor on its core functions. Each row becomes a measurable acceptance test in the milestone that owns it; a row we can't beat is reported plainly, never hidden.
+
+| Axis | VocAlign 7 Pro baseline | HVDA must |
+|---|---|---|
+| Timing alignment accuracy | SmartAlign, tightness, Sync Points | Lower onset/offset error vs guide on the corpus (ms, per phrase), incl. consonants and breaths; sync points and tightness equivalents |
+| Pitch alignment / transfer | Pitch align to guide, SmartPitch (harmonies only where needed), Transpose | Note-aware pitch follow (per note, keeps the dub's own vibrato/scoops unless asked), harmony-safe, transpose — in the same edit as timing |
+| Audio quality of aligned/tuned result | Industry-standard, artifacts at hard stretch | No robotic/phasey tone, no stutters, consonants/breaths untouched (#1), blind A/B ≥ VocAlign on the corpus |
+| Formant | Individual or global formant ("vocal width") | Per-note and global formant, natural by default |
+| Stack workflow | Multi-track workspace, flexible guide/dub, per track/clip control | Same, plus group actions, comp lanes, confidence map, auto re-align when guide edits change |
+| Plugin footprint | Two products, two ARA slots ($399 bundle) | One plugin, one ARA slot |
+| Ease of use | ARA, little setup | No-record rule (§6.5): insert and go; fewer clicks than VocAlign for a lead + 3 doubles |
+| Protected areas / control | Protected Areas, per-region settings | Protected regions + per-note locks |
+| Reliability / recall | Reported ARA dropouts in Pro Tools | Crash-durable recall, checksummed sessions, no dropouts in host matrix |
+| Speed | Analysis on transfer | Background analysis, notes visible within seconds per region |
+| Price / licensing | $399 bundle | $199–399 one product, no subscription gate |
+
+**Melodyne functions that are first-class in HVDA's Pitch mode** (parity or better): note blobs with pitch drift, pitch centre / pitch modulation (vibrato) / pitch drift tools, note separation and joining, timing/stretch per note, amplitude per note, formant per note, sibilant/breath handling, scale/key snap and correction macro, multi-track note view, undo history. Quality bar: blind A/B ≥ Melodyne on corrected phrases.
+
 ## 3. Constraints
 
 - **Toolchain (matches the user's existing plugins):** JUCE 8 + CMake, C++17/20, framework-free DSP core in its own static library with offline tests, universal binary (arm64 + x86_64), macOS 11+ deployment target, hidden symbol visibility (as in Shrimptech's CMakeLists).
