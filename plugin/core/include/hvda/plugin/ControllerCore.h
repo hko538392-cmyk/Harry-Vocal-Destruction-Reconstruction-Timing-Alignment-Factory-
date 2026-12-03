@@ -145,10 +145,17 @@ public:
     /// Audio thread: pins the current render state (null until the source's samples are loaded).
     RtSlot<ModRender>::Guard acquire() const noexcept { return render_.acquire(); }
 
+    /// Per-modification mute / solo (editor track headers). Audible when not muted and, if any
+    /// modification of the document is soloed, itself soloed. Any thread; the audio thread only loads.
+    bool muted() const noexcept { return muted_.load(std::memory_order_relaxed); }
+    bool soloed() const noexcept { return solo_.load(std::memory_order_relaxed); }
+    bool audible(bool anySolo) const noexcept { return !muted() && (!anySolo || soloed()); }
+
 private:
     friend class ControllerCore;
     std::string id_, sourceId_; ///< guarded by the core's mutex for writes (message thread only)
     RtSlot<ModRender> render_;
+    std::atomic<bool> muted_{false}, solo_{false};
 };
 
 class ControllerCore
@@ -260,6 +267,31 @@ public:
     /// Readable by the UI; any thread.
     void noteOfflineRenderFailure() noexcept { offlineFailures_.fetch_add(1); }
     uint64_t offlineRenderFailures() const noexcept { return offlineFailures_.load(); }
+    // ---- editor UI queries (message thread; the render reads are safe from any thread) ----
+    /// Bumped (any thread) whenever a source's status / progress or a modification's audio changed:
+    /// the editor polls it on its timer and refreshes only when it moved. Never blocks.
+    uint64_t uiGeneration() const noexcept { return uiGeneration_.load(); }
+    /// The immutable analysis of the modification's source (null until analysed).
+    std::shared_ptr<const AnalysedSource> analysisFor(const std::string& modId) const;
+    /// What the editor shows of a modification's edit list.
+    struct EditSnapshot
+    {
+        uint64_t revision = 0;
+        std::vector<NoteEdit> noteEdits; ///< current SetNote edits, one per anchor
+        bool canUndo = false, canRedo = false;
+    };
+    EditSnapshot editSnapshot(const std::string& modId) const;
+    /// Mono mix of the modification's last good render (original where never rendered) for source
+    /// samples [start, start + n). False for an unknown modification or one with no audio yet.
+    bool readOutputMono(const std::string& modId, int64_t start, int n, float* dst) const;
+    /// True while a render of the modification is queued or running (its output is about to change).
+    bool renderPending(const std::string& modId) const;
+    void setTrackMute(const std::string& modId, bool on);
+    void setTrackSolo(const std::string& modId, bool on);
+    bool anySolo() const noexcept { return anySolo_.load(std::memory_order_relaxed); }
+    bool trackMuted(const std::string& modId) const;
+    bool trackSoloed(const std::string& modId) const;
+
     /// A/B audition (editor renderer): while set, playback reads the original samples.
     void setAuditionOriginal(bool on) noexcept { auditionOriginal_.store(on); }
     bool auditionOriginal() const noexcept { return auditionOriginal_.load(); }
@@ -292,6 +324,7 @@ private:
     void refreshGroupLocked(const std::string& modId, int64_t a, int64_t b, bool whole);
     std::shared_ptr<const PitchMap> pitchMapLocked(const std::string& modId, const AnalysedSource& an) const;
     void updateSessionKeyLocked();
+    void refreshAnySoloLocked();
     void notifySource(const std::string& id) const;
     void notifyMod(const std::string& id) const;
     void reclaimAll();
@@ -319,6 +352,8 @@ private:
     bool corruptNextStore_ = false;
     bool mirrorDirty_ = false;
     std::atomic<bool> auditionOriginal_{false};
+    std::atomic<bool> anySolo_{false};
+    mutable std::atomic<uint64_t> uiGeneration_{1};
 
     std::deque<std::string> queue_;
     std::condition_variable queueCv_;
