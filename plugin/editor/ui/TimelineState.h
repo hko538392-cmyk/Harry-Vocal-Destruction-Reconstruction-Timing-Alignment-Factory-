@@ -31,9 +31,15 @@ struct TimeAxis
     int64_t xToSample(double x) const { return viewStart + static_cast<int64_t>(std::llround((x - x0) * samplesPerPixel())); }
 };
 
-/// `s` zoomed by `factor` (> 1 zooms in) keeping `anchor` at the same fraction of the view, so the
-/// anchor stays at the same pixel. The span is clamped to [minSpan, maxSpan]; the view is then shifted
-/// to stay inside [lo, hi] when the span allows it.
+/// `s` zoomed by `factor` (> 1 zooms in) around `anchor`.
+///
+/// Anchor contract:
+///  * When the anchor-preserving view (the anchor kept at the same fraction of the view, so at the same
+///    pixel) fits inside [lo, hi], the result is exactly that view: the anchor moves by at most 1 px.
+///  * When that view would poke out of [lo, hi] (zooming out near an end of the extent), it is shifted by the
+///    minimum that brings it back inside, so the anchor may move on screen, but it always stays visible
+///    (the result always contains `anchor` when the input view did).
+///  * The span is first clamped to [minSpan, maxSpan]; a span wider than [lo, hi] is placed at `lo`.
 inline TimelineState zoomedAround(const TimelineState& s, double factor, int64_t anchor, int64_t minSpan, int64_t maxSpan,
                                   int64_t lo, int64_t hi)
 {
@@ -41,20 +47,32 @@ inline TimelineState zoomedAround(const TimelineState& s, double factor, int64_t
     const double span = static_cast<double>(s.span());
     const double frac = std::clamp((static_cast<double>(anchor - s.viewStart)) / std::max(1.0, span), 0.0, 1.0);
     const double newSpan = std::clamp(span / std::max(1e-6, factor), static_cast<double>(minSpan), static_cast<double>(maxSpan));
+    const int64_t width = static_cast<int64_t>(std::llround(newSpan));
     r.viewStart = static_cast<int64_t>(std::llround(static_cast<double>(anchor) - frac * newSpan));
-    r.viewEnd = r.viewStart + static_cast<int64_t>(std::llround(newSpan));
-    // keep the zoom anchored: only shift to stay in range when that does not move the anchor off-screen
-    if (r.viewStart < lo && r.viewEnd - lo <= maxSpan)
+    r.viewEnd = r.viewStart + width;
+    if (r.viewEnd > hi) // minimal shift left ...
     {
-        const int64_t d = lo - r.viewStart;
-        r.viewStart += d;
-        r.viewEnd += d;
+        r.viewStart -= r.viewEnd - hi;
+        r.viewEnd = hi;
     }
-    if (r.viewEnd > hi && r.viewStart - (r.viewEnd - hi) >= lo)
+    if (r.viewStart < lo) // ... then right (wins when the span is wider than the extent)
     {
-        const int64_t d = r.viewEnd - hi;
-        r.viewStart -= d;
-        r.viewEnd -= d;
+        r.viewStart = lo;
+        r.viewEnd = lo + width;
+    }
+    // keep the anchor on screen
+    if (anchor >= s.viewStart && anchor <= s.viewEnd)
+    {
+        if (anchor < r.viewStart)
+        {
+            r.viewEnd -= r.viewStart - anchor;
+            r.viewStart = anchor;
+        }
+        else if (anchor > r.viewEnd)
+        {
+            r.viewStart += anchor - r.viewEnd;
+            r.viewEnd = anchor;
+        }
     }
     return r;
 }

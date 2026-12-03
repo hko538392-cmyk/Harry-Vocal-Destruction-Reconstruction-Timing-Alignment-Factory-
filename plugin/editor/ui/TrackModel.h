@@ -79,6 +79,8 @@ struct TrackModel
     const void* viewFor = nullptr;                      ///< snap.analysis the view was (or is being) built for
     uint64_t outputFor = ~uint64_t{0};                             ///< edit revision the output was (or is being) built for
     bool outputBuilding = false, outputStale = false;
+    bool outputFailed = false;                          ///< the last output read failed ...
+    uint64_t outputFailedGen = 0;                       ///< ... at this backend generation (retry only after it changes)
 
     int64_t timelineStart() const { return snap.timelineOffset; }
     int64_t timelineEnd() const { return snap.timelineOffset + snap.length; }

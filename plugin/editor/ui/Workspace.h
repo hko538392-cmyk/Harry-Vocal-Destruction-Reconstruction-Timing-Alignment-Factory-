@@ -146,6 +146,7 @@ private:
 
     std::vector<std::shared_ptr<TrackModel>> tracks_;
     std::atomic<int> pendingJobs_{0};
+    uint64_t epoch_ = 0; ///< bumped by setBackend; async completions of an older epoch are dropped
     std::shared_ptr<std::atomic<bool>> cancel_ = std::make_shared<std::atomic<bool>>(false);
 
     std::unique_ptr<TopBar> topBar_;

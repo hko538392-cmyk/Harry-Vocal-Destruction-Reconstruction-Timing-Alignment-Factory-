@@ -135,6 +135,109 @@ TEST_CASE("workspace_zoom_anchored_to_cursor", "[workspace]")
     CHECK(std::abs(ws.timeMap().sampleToX(mid) - before) <= 1.0);
 }
 
+TEST_CASE("timeline_zoom_anchor_contract_at_the_extent_clamps", "[workspace]")
+{
+    constexpr int64_t sr = 48000;
+    constexpr int64_t lo = 0, hi = 60 * sr, minSpan = sr / 20, maxSpan = hi - lo;
+    const auto px = [](const TimelineState& t, int64_t s) { return static_cast<double>(s - t.viewStart) / static_cast<double>(t.span()); };
+
+    // near the start: cursor 1 s, view at 0, zoom out. The anchor-preserving view would start at -1 s, so the
+    // view shifts by the minimum (1 s), lands on the start of the extent and keeps the cursor visible.
+    {
+        TimelineState t;
+        t.viewStart = 0;
+        t.viewEnd = 10 * sr;
+        const TimelineState r = zoomedAround(t, 0.5, 1 * sr, minSpan, maxSpan, lo, hi);
+        CHECK(r.span() == 20 * sr);
+        CHECK(r.viewStart == lo);
+        CHECK(r.viewEnd == 20 * sr);
+        CHECK(r.viewStart <= 1 * sr);
+        CHECK(r.viewEnd >= 1 * sr);
+    }
+    // near the end, the mirror image: shifted left by exactly the overhang (1 s)
+    {
+        TimelineState t;
+        t.viewStart = 50 * sr;
+        t.viewEnd = 60 * sr;
+        const TimelineState r = zoomedAround(t, 0.5, 59 * sr, minSpan, maxSpan, lo, hi);
+        CHECK(r.span() == 20 * sr);
+        CHECK(r.viewEnd == hi);
+        CHECK(r.viewStart == 40 * sr);
+        CHECK(r.viewStart <= 59 * sr);
+    }
+    // zooming all the way out from either end shows the whole extent
+    {
+        TimelineState t;
+        t.viewStart = 55 * sr;
+        t.viewEnd = 60 * sr;
+        const TimelineState r = zoomedAround(t, 1e-4, 59 * sr, minSpan, maxSpan, lo, hi);
+        CHECK(r.viewStart == lo);
+        CHECK(r.viewEnd == hi);
+    }
+    // no clamping needed and a net zoom that is not 1: the anchor stays within 1 px of the fraction it had
+    {
+        TimelineState t;
+        t.viewStart = 20 * sr;
+        t.viewEnd = 40 * sr;
+        const int64_t anchor = 27 * sr + 1234;
+        const double f = px(t, anchor);
+        TimelineState r = t;
+        for (const double factor : {2.0, 3.0, 0.5, 1.5}) // net 4.5
+        {
+            r = zoomedAround(r, factor, anchor, minSpan, maxSpan, lo, hi);
+            CHECK(r.viewStart >= lo);
+            CHECK(r.viewEnd <= hi);
+            // 1000 px wide view: |dx| <= 1 px  <=>  |dfrac| <= 1/1000
+            CHECK(std::abs(px(r, anchor) - f) <= 1.0 / 1000.0);
+        }
+        CHECK(r.span() != t.span());
+        CHECK(std::abs(static_cast<double>(t.span()) / static_cast<double>(r.span()) - 4.5) < 0.01);
+    }
+}
+
+TEST_CASE("workspace_failing_output_read_is_not_retried_in_a_loop", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.failOutput = true;
+    auto t = FakeBackend::track("vox1", 6, true);
+    t.editRevision = 1; // an edit exists, so the processed audio has to be read back
+    be.set({t});
+    Workspace ws;
+    ws.setBackend(&be);
+    REQUIRE(pumpUntil([&] { return settled(ws) && be.outputReads.load() > 0; }));
+    pumpUntil([] { return false; }, 300); // let any retry settle
+    const int reads = be.outputReads.load();
+    pumpUntil([] { return false; }, 600); // ~18 refresh ticks at 30 Hz
+    CHECK(be.outputReads.load() == reads);
+
+    // a backend change (the core published something) is the cue to try again
+    be.failOutput = false;
+    be.mutate([](std::vector<TrackSnapshot>&) {});
+    CHECK(pumpUntil([&] { return be.outputReads.load() > reads && settled(ws); }));
+}
+
+TEST_CASE("workspace_pending_jobs_never_go_negative_across_set_backend", "[workspace]")
+{
+    Juce j;
+    FakeBackend be1, be2;
+    be1.set({FakeBackend::track("a", 6, true), FakeBackend::track("b", 6, true, 1)});
+    be2.set({FakeBackend::track("c", 6, true, 2)});
+    Workspace ws;
+    ws.setBackend(&be1);
+    // the derive jobs finish and queue their completions, but the message loop is not run yet
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    ws.setBackend(&be2); // the stale completions then arrive while the new backend's jobs are pending
+    int lowest = 0;
+    REQUIRE(pumpUntil([&] {
+        lowest = std::min(lowest, ws.pendingJobs());
+        return settled(ws);
+    }));
+    pumpUntil([&] { lowest = std::min(lowest, ws.pendingJobs()); return false; }, 200);
+    CHECK(lowest >= 0);
+    CHECK(ws.pendingJobs() == 0);
+}
+
 TEST_CASE("pianoroll_blob_geometry", "[workspace]")
 {
     TimeAxis tm;
