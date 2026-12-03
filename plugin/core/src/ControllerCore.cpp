@@ -153,6 +153,33 @@ void ControllerCore::sourceCreated(const SourceDesc& desc)
     notifySource(desc.persistentId);
 }
 
+bool ControllerCore::rekeySource(const std::string& from, const std::string& to)
+{
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (from == to)
+            return sources_.count(from) != 0;
+        auto it = sources_.find(from);
+        if (it == sources_.end() || sources_.count(to) != 0)
+            return false;
+        std::shared_ptr<Source> s = it->second;
+        sources_.erase(it);
+        s->desc.persistentId = to; // a running job matches its modifications by this, not by its queued id
+        sources_[to] = s;
+        for (auto& q : queue_)
+            if (q == from)
+                q = to;
+        for (auto& m : mods_)
+            if (m.second->sourceId_ == from)
+                m.second->sourceId_ = to;
+        model_.renameSource(from, to);
+        mirrorDirty_ = true;
+        stateCv_.notify_all();
+    }
+    notifySource(to);
+    return true;
+}
+
 void ControllerCore::sourceDestroyed(const std::string& sourceId)
 {
     std::shared_ptr<Source> s;
@@ -417,7 +444,7 @@ void ControllerCore::runJob(const std::string& sourceId)
         s->progress.store(0.25f);
         updateSessionKeyLocked();
         for (auto& m : mods_)
-            if (m.second->sourceId() == sourceId)
+            if (m.second->sourceId() == s->desc.persistentId) // current id (the source may have been rekeyed)
                 publishRenderLocked(*m.second, s); // original audio plays from here on
         stateCv_.notify_all();
     }
@@ -462,7 +489,7 @@ void ControllerCore::runJob(const std::string& sourceId)
         s->analysis = std::make_shared<const AnalysedSource>(std::move(*an));
         s->progress.store(1.0f);
         for (auto& m : mods_)
-            if (m.second->sourceId() == sourceId)
+            if (m.second->sourceId() == s->desc.persistentId)
                 publishRenderLocked(*m.second, s);
     }
     finish(AnalysisState::Ready);
@@ -658,6 +685,26 @@ void ControllerCore::modificationDestroyed(const std::string& modId)
     }
 }
 
+bool ControllerCore::rekeyModification(const std::string& from, const std::string& to)
+{
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (from == to)
+            return mods_.count(from) != 0;
+        auto it = mods_.find(from);
+        if (it == mods_.end() || mods_.count(to) != 0)
+            return false;
+        std::shared_ptr<ModHandle> h = it->second;
+        mods_.erase(it);
+        h->id_ = to;
+        mods_[to] = h;
+        model_.renameModification(from, to);
+        mirrorDirty_ = true;
+    }
+    notifyMod(to);
+    return true;
+}
+
 uint64_t ControllerCore::applyEdit(const std::string& modId, EditOp op)
 {
     uint64_t seq = 0;
@@ -815,22 +862,30 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
         {
             recoveryReasons_ |= kRecoveryMirrorNewer;
             if (candidate)
+            {
                 recoveryCandidate_ = candidate;
+                recoveryRevision_ = candidate->revision;
+                // The host's filter only lives for this call: keep its answers for acceptRecovery().
+                recoveryModMap_.clear();
+                recoverySrcMap_.clear();
+                for (const auto& m : candidate->modifications)
+                {
+                    if (auto live = modMap(m.modPersistentId))
+                        recoveryModMap_[m.modPersistentId] = *live;
+                    if (auto live = srcMap(m.sourcePersistentId))
+                        recoverySrcMap_[m.sourcePersistentId] = *live;
+                }
+            }
         }
-        if (!keyIsZero(st.sessionKey))
+        // A filtered restore imports objects from another document: its key names that document's mirror.
+        if (!mapping.filtered && !keyIsZero(st.sessionKey))
             sessionKey_ = st.sessionKey;
-        std::set<std::string> archivedMods;
-        for (const auto& m : st.modifications)
-            archivedMods.insert(m.modPersistentId);
-        const IdRemap remap = [&](const std::string& id) -> std::string {
-            if (archivedMods.count(id) != 0)
-                if (auto m = modMap(id))
-                    return *m;
-            if (auto s = srcMap(id))
-                return *s;
-            return id;
-        };
-        model_.restore(st, remap, [&](const std::string& archivedId) { return modMap(archivedId).has_value(); });
+        // Modification and source ids are separate namespaces (a source may share a modification's id).
+        IdRemaps remaps;
+        remaps.modification = [&](const std::string& id) { return modMap(id).value_or(id); };
+        remaps.source = [&](const std::string& id) { return srcMap(id).value_or(id); };
+        model_.restore(st, remaps, [&](const std::string& archivedId) { return modMap(archivedId).has_value(); });
+        model_.advanceRevisionTo(st.revision); // never below the blob's: a later store must not look older
         for (const auto& m : st.modifications)
             if (auto live = modMap(m.modPersistentId))
                 restoredMods.push_back(*live);
@@ -887,9 +942,31 @@ bool ControllerCore::acceptRecovery()
         std::lock_guard<std::mutex> lk(mu_);
         if (!recoveryCandidate_)
             return false;
-        const SessionState cand = std::move(*recoveryCandidate_);
+        const SessionState& cand = *recoveryCandidate_;
+        const auto liveMod = [&](const std::string& archived) -> const std::string* {
+            auto it = recoveryModMap_.find(archived);
+            return it != recoveryModMap_.end() && mods_.count(it->second) != 0 ? &it->second : nullptr;
+        };
+        bool any = false;
+        for (const auto& m : cand.modifications)
+            any = any || liveMod(m.modPersistentId) != nullptr;
+        if (!any)
+            return false; // nothing would be restored: keep the offer, report failure
+        IdRemaps remaps;
+        remaps.modification = [&](const std::string& id) {
+            auto it = recoveryModMap_.find(id);
+            return it != recoveryModMap_.end() ? it->second : id;
+        };
+        remaps.source = [&](const std::string& id) {
+            auto it = recoverySrcMap_.find(id);
+            return it != recoverySrcMap_.end() ? it->second : id;
+        };
+        model_.restore(cand, remaps, [&](const std::string& id) { return liveMod(id) != nullptr; });
+        // Past the mirror's revision: once saved, this mirror state is no longer "newer".
+        model_.advanceRevisionTo(std::max(cand.revision, recoveryRevision_) + 1);
         recoveryCandidate_.reset();
-        model_.restore(cand, IdRemap{}, [&](const std::string& id) { return mods_.count(id) != 0; });
+        recoveryModMap_.clear();
+        recoverySrcMap_.clear();
         recoveryReasons_ = kRecoveryNone;
         mirrorDirty_ = true;
         for (auto& m : mods_)
@@ -906,8 +983,16 @@ bool ControllerCore::acceptRecovery()
 void ControllerCore::dismissRecovery()
 {
     std::lock_guard<std::mutex> lk(mu_);
+    if (recoveryCandidate_)
+    {
+        // Saving (even without an edit) now writes a revision past the dismissed mirror state.
+        model_.advanceRevisionTo(std::max(recoveryCandidate_->revision, recoveryRevision_) + 1);
+        mirrorDirty_ = true;
+    }
     recoveryReasons_ = kRecoveryNone;
     recoveryCandidate_.reset();
+    recoveryModMap_.clear();
+    recoverySrcMap_.clear();
 }
 
 void ControllerCore::corruptNextStore()

@@ -18,7 +18,9 @@ endif()
 
 # Plugin controller-adapter tests (fake ARA host layer; the ARA TestHost needs full Xcode). A separate
 # executable: hvda_tests replaces global operator new for its allocation-counting render tests.
-add_executable(hvda_plugin_tests plugin/doc_controller_test.cpp plugin/playback_renderer_test.cpp)
+add_executable(hvda_plugin_tests plugin/doc_controller_test.cpp plugin/playback_renderer_test.cpp
+               plugin/shell_lifecycle_test.cpp plugin/restore_recovery_test.cpp
+               plugin/offline_bounce_test.cpp)
 target_link_libraries(hvda_plugin_tests PRIVATE hvda_plugin_core hvda_test_support Catch2::Catch2WithMain)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_plugin_tests PRIVATE -Wall -Wextra -Wpedantic)

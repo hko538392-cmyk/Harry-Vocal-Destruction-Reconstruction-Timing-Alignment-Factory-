@@ -23,7 +23,8 @@ run_config() { # name build-type sanitize archs
     -DCMAKE_BUILD_TYPE="$type" -DHVDA_SANITIZE="$san" \
     -DCMAKE_OSX_ARCHITECTURES="$archs" -DHVDA_BUILD_PLUGIN=OFF ${extra[@]+"${extra[@]}"}
   cmake --build "$dir" --parallel
-  ctest --test-dir "$dir" --output-on-failure
+  # Parallel: serially, the Debug ASan config takes hours (the dsp segment tests run minutes each).
+  ctest --test-dir "$dir" --output-on-failure --parallel "${HVDA_CTEST_JOBS:-$(sysctl -n hw.ncpu)}"
 }
 
 "$ROOT/scripts/check_no_audio.sh"

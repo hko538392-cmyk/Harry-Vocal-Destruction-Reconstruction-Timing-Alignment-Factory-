@@ -4,6 +4,51 @@
 
 namespace hvda::plugin
 {
+namespace
+{
+/// juce::ReadWriteLock as the core's ProcessingLock.
+class JuceProcessingLock : public ProcessingLock
+{
+public:
+    explicit JuceProcessingLock(juce::ReadWriteLock& l) : lock_(l) {}
+    bool tryEnterRead() noexcept override { return lock_.tryEnterRead(); }
+    void enterRead() noexcept override { lock_.enterRead(); }
+    void exitRead() noexcept override { lock_.exitRead(); }
+
+private:
+    juce::ReadWriteLock& lock_;
+};
+
+/// The renderer's playback regions (called with the processing lock held for reading).
+class AraRegions : public RegionSource
+{
+public:
+    AraRegions(juce::ARAPlaybackRenderer& r, double hostRate) : renderer_(r), hostRate_(hostRate) {}
+    void collect(std::vector<BlockRegion>& out) override
+    {
+        for (auto* region : renderer_.getPlaybackRegions())
+        {
+            auto* mod = region->getAudioModification<HvdaAudioModification>();
+            if (mod == nullptr || !mod->handle)
+                continue;
+            const auto range = region->getSampleRange(hostRate_, juce::ARAPlaybackRegion::IncludeHeadAndTail::no);
+            BlockRegion b;
+            b.mod = mod->handle;
+            b.timing.hostRate = hostRate_;
+            b.timing.playbackStart = range.getStart();
+            b.timing.playbackEnd = range.getEnd();
+            b.timing.modStartSec = region->getStartInAudioModificationTime();
+            b.sourceRate = mod->getAudioSource()->getSampleRate();
+            out.push_back(std::move(b));
+        }
+    }
+
+private:
+    juce::ARAPlaybackRenderer& renderer_;
+    double hostRate_;
+};
+} // namespace
+
 void HvdaPlaybackRenderer::prepareToPlay(double sampleRate, int maximumSamplesPerBlock, int numChannels,
                                          juce::AudioProcessor::ProcessingPrecision precision, AlwaysNonRealtime alwaysNonRealtime)
 {
@@ -11,7 +56,7 @@ void HvdaPlaybackRenderer::prepareToPlay(double sampleRate, int maximumSamplesPe
     sampleRate_ = sampleRate;
     maxBlock_ = maximumSamplesPerBlock;
     numChannels_ = numChannels;
-    renderer_.prepare(maximumSamplesPerBlock, numChannels);
+    processor_.prepare(maximumSamplesPerBlock, numChannels, 256);
 }
 
 void HvdaPlaybackRenderer::releaseResources()
@@ -27,37 +72,18 @@ bool HvdaPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer, juce::
     if (!positionInfo.getIsPlaying() || n <= 0 || n > maxBlock_)
         return true;
 
-    // Model edits hold the write side; never block the audio thread on them (silence for that block).
-    const juce::ScopedTryReadLock lock(owner_.processingLock());
-    if (!lock.isLocked())
-        return true;
-
+    // Realtime: try-lock, silence while the host edits. Offline: wait for pending analysis / renders
+    // outside the lock, then block on it, so a bounce reflects the last edit (PlaybackBlockProcessor).
+    JuceProcessingLock lock(owner_.processingLock());
+    AraRegions regions(*this, sampleRate_);
     const int64_t blockStart = positionInfo.getTimeInSamples().orFallback(0);
     const int ch = juce::jmin(buffer.getNumChannels(), numChannels_);
-    ControllerCore& core = owner_.core();
-    const bool original = core.auditionOriginal();
-    for (auto* region : getPlaybackRegions())
-    {
-        auto* mod = region->getAudioModification<HvdaAudioModification>();
-        if (mod == nullptr || !mod->handle)
-            continue;
-        const auto range = region->getSampleRange(sampleRate_, juce::ARAPlaybackRegion::IncludeHeadAndTail::no);
-        RegionTiming t;
-        t.hostRate = sampleRate_;
-        t.playbackStart = range.getStart();
-        t.playbackEnd = range.getEnd();
-        t.modStartSec = region->getStartInAudioModificationTime();
-        if (blockStart + n <= t.playbackStart || blockStart >= t.playbackEnd)
-            continue;
-        if (realtime == juce::AudioProcessor::Realtime::no)
-        {
-            // Offline bounce: wait for analysis + pending renders of exactly the samples this block reads.
-            const double srcRate = mod->getAudioSource()->getSampleRate();
-            const auto [s, e] = RegionRenderer::sourceRangeFor(t, srcRate, blockStart, n);
-            core.waitForRender(*mod->handle, s, e, std::chrono::seconds(60));
-        }
-        renderer_.render(*mod->handle, t, blockStart, n, buffer.getArrayOfWritePointers(), ch, true, original);
-    }
+    const auto result = processor_.process(owner_.core(), lock, regions, realtime == juce::AudioProcessor::Realtime::yes,
+                                           blockStart, n, buffer.getArrayOfWritePointers(), ch);
+    if (result == PlaybackBlockProcessor::Result::WaitFailed) // offline only: logging is fine here
+        juce::Logger::writeToLog("HVDA Editor: offline render wait failed or timed out at sample "
+                                 + juce::String(static_cast<juce::int64>(blockStart))
+                                 + "; the block was rendered from what was ready.");
     return true;
 }
 } // namespace hvda::plugin

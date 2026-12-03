@@ -58,6 +58,40 @@ EditList& DocumentModel::editsFor(const std::string& id) { return groups_.at(mod
 const std::string& DocumentModel::sharedGroupId(const std::string& id) const { return mods_.at(id).groupId; }
 const std::string& DocumentModel::sourceId(const std::string& id) const { return mods_.at(id).sourceId; }
 
+bool DocumentModel::renameModification(const std::string& from, const std::string& to)
+{
+    if (from == to)
+        return mods_.count(from) != 0;
+    auto it = mods_.find(from);
+    if (it == mods_.end() || mods_.count(to) != 0)
+        return false;
+    Mod m = it->second;
+    mods_.erase(it);
+    mods_[to] = std::move(m);
+    ++structRev_;
+    return true;
+}
+
+void DocumentModel::renameSource(const std::string& from, const std::string& to)
+{
+    bool any = false;
+    for (auto& m : mods_)
+        if (m.second.sourceId == from)
+        {
+            m.second.sourceId = to;
+            any = true;
+        }
+    if (any)
+        ++structRev_;
+}
+
+void DocumentModel::advanceRevisionTo(uint64_t r)
+{
+    const uint64_t cur = revision();
+    if (r > cur)
+        structRev_ += r - cur;
+}
+
 void DocumentModel::makeUnique(const std::string& id)
 {
     Mod& m = mods_.at(id);
@@ -105,12 +139,19 @@ void DocumentModel::restore(const SessionState& state, const IdRemap& remap)
 
 void DocumentModel::restore(const SessionState& state, const IdRemap& remap, const std::function<bool(const std::string&)>& filter)
 {
+    restore(state, IdRemaps{remap, remap}, filter);
+}
+
+void DocumentModel::restore(const SessionState& state, const IdRemaps& remaps, const std::function<bool(const std::string&)>& filter)
+{
+    const auto modId = [&](const std::string& id) { return remaps.modification ? remaps.modification(id) : id; };
+    const auto srcId = [&](const std::string& id) { return remaps.source ? remaps.source(id) : id; };
     for (const auto& ms : state.modifications)
     {
         if (!filter(ms.modPersistentId))
             continue;
-        const std::string id = remap ? remap(ms.modPersistentId) : ms.modPersistentId;
-        const std::string src = remap ? remap(ms.sourcePersistentId) : ms.sourcePersistentId;
+        const std::string id = modId(ms.modPersistentId);
+        const std::string src = srcId(ms.sourcePersistentId);
         detach(id);
         std::string group = ms.sharedGroupId.empty() ? freshGroupId(id) : ms.sharedGroupId;
         auto live = groups_.find(group);
@@ -124,7 +165,7 @@ void DocumentModel::restore(const SessionState& state, const IdRemap& remap, con
             {
                 if (other.sharedGroupId != ms.sharedGroupId)
                     continue;
-                auto m = mods_.find(remap ? remap(other.modPersistentId) : other.modPersistentId);
+                auto m = mods_.find(modId(other.modPersistentId));
                 related = related || (m != mods_.end() && m->second.groupId == group);
             }
             if (!related)

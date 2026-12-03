@@ -81,6 +81,9 @@ void HvdaEditorComponent::timerCallback()
             }
             if (core.recoveryAvailable())
                 next.add("A newer crash-recovery copy of this session is available.");
+            if (const auto failed = core.offlineRenderFailures(); failed != 0)
+                next.add("Offline bounce: " + juce::String(static_cast<juce::int64>(failed))
+                         + " block(s) rendered before processing finished (wait failed or timed out).");
         }
     }
     if (next != lines_)

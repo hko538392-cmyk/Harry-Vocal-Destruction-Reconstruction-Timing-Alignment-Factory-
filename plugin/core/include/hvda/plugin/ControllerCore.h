@@ -106,6 +106,9 @@ struct RestoreMapping
 {
     std::function<std::optional<std::string>(const std::string&)> modification;
     std::function<std::optional<std::string>(const std::string&)> source;
+    /// The host passed an ARA restore filter (e.g. importing regions from another project): the blob's
+    /// session key is not adopted, since it identifies the other project's crash mirror.
+    bool filtered = false;
 };
 
 /// What a render job sees (the default RenderFn renders with renderUnit over `inputs`).
@@ -128,11 +131,14 @@ struct ModRender
     ~ModRender();
 };
 
-/// One modification as the audio thread sees it. Lives as long as the ARA modification.
+/// One modification as the audio thread sees it. Lives as long as the ARA modification (and keeps its
+/// identity across persistent-id changes: the core renames it in place).
 class ModHandle
 {
 public:
     ModHandle(std::string id, std::string sourceId) : id_(std::move(id)), sourceId_(std::move(sourceId)) {}
+    /// The ids change only in ControllerCore::rekeySource / rekeyModification (host / message thread):
+    /// read them on that thread, never on the audio thread.
     const std::string& id() const noexcept { return id_; }
     const std::string& sourceId() const noexcept { return sourceId_; }
 
@@ -141,7 +147,7 @@ public:
 
 private:
     friend class ControllerCore;
-    const std::string id_, sourceId_;
+    std::string id_, sourceId_; ///< guarded by the core's mutex for writes (message thread only)
     RtSlot<ModRender> render_;
 };
 
@@ -173,7 +179,12 @@ public:
     ControllerCore& operator=(const ControllerCore&) = delete;
 
     // ---- ARA model (host / message thread) ----
+    /// Registers a source, or updates the description of a known one (no re-read: see sourceContentChanged).
     void sourceCreated(const SourceDesc& desc);
+    /// The host changed a source's persistent id: the source, its loaded samples and analysis, its
+    /// modifications, their groups and every later store follow the new id. False if `from` is unknown
+    /// or `to` is taken.
+    bool rekeySource(const std::string& from, const std::string& to);
     void sourceDestroyed(const std::string& sourceId);
     /// willEnableAudioSourceSamplesAccess(enable = false) / didEnable(true). Enabling queues the
     /// background read + hash + analysis when the source is not loaded yet (No-record rule).
@@ -189,6 +200,9 @@ public:
     std::shared_ptr<ModHandle> modificationCreated(const std::string& modId, const std::string& sourceId,
                                                    const std::optional<std::string>& cloneOf);
     void modificationDestroyed(const std::string& modId);
+    /// The host changed a modification's persistent id: its handle, group and edits follow. False if
+    /// `from` is unknown or `to` is taken.
+    bool rekeyModification(const std::string& from, const std::string& to);
 
     // ---- edits (editor, debug hook) ----
     /// Appends `op` to the modification's (shared) edit list; re-renders the affected spans of every
@@ -197,6 +211,9 @@ public:
     bool undo(const std::string& modId);
     bool redo(const std::string& modId);
     /// ARA isAudioModificationPreservingAudioSourceSignal: true while the modification has no edits.
+    /// Not reachable through JUCE 8.0.17: ARADocumentControllerSpecialisation does not forward
+    /// doIsAudioModificationPreservingAudioSourceSignal, so hosts see JUCE's default (false). Kept for
+    /// when JUCE exposes it (task-14 ruling).
     bool isPreservingSourceSignal(const std::string& modId) const;
 
     // ---- persistence ----
@@ -211,7 +228,10 @@ public:
     uint32_t recoveryReasons() const;
     /// The mirror state on offer (captured at restore time, so later mirror writes cannot lose it).
     std::optional<SessionState> recoveryCandidate() const;
-    /// Applies the recovery candidate (identity ids) and clears the offer. False if there is none.
+    /// Applies the recovery candidate through the same archive-id mapping as the restore that offered
+    /// it, then clears the offer. False (offer kept) if there is none or none of its modifications maps
+    /// to a live one. Accepting or dismissing raises the revision past the mirror's, so the same mirror
+    /// state is not offered again once the document is saved.
     bool acceptRecovery();
     void dismissRecovery();
     /// HVDA_DEBUG_CORRUPT_NEXT_STORE: the next store() flips one payload byte (checksum then fails).
@@ -236,6 +256,10 @@ public:
     /// edits, analysed, then until no render overlaps [s, e) (source samples). False on timeout or a
     /// failed render. Never call from a realtime audio thread.
     bool waitForRender(const ModHandle& mod, int64_t s, int64_t e, std::chrono::milliseconds timeout);
+    /// Offline bounces whose wait failed or timed out (the block was rendered with whatever was ready).
+    /// Readable by the UI; any thread.
+    void noteOfflineRenderFailure() noexcept { offlineFailures_.fetch_add(1); }
+    uint64_t offlineRenderFailures() const noexcept { return offlineFailures_.load(); }
     /// A/B audition (editor renderer): while set, playback reads the original samples.
     void setAuditionOriginal(bool on) noexcept { auditionOriginal_.store(on); }
     bool auditionOriginal() const noexcept { return auditionOriginal_.load(); }
@@ -287,6 +311,11 @@ private:
     std::optional<std::array<uint8_t, 16>> sessionKey_;
     uint32_t recoveryReasons_ = kRecoveryNone;
     std::optional<SessionState> recoveryCandidate_;
+    /// The archive-id mapping of the restore that captured recoveryCandidate_, materialised then (the
+    /// host's restore filter is gone afterwards): archived id -> live id, mapped ids only.
+    std::map<std::string, std::string> recoveryModMap_, recoverySrcMap_;
+    uint64_t recoveryRevision_ = 0; ///< the mirror revision on offer
+    std::atomic<uint64_t> offlineFailures_{0};
     bool corruptNextStore_ = false;
     bool mirrorDirty_ = false;
     std::atomic<bool> auditionOriginal_{false};

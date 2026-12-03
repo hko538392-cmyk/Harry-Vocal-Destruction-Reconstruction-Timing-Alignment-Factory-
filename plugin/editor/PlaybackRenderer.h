@@ -9,9 +9,11 @@ namespace hvda::plugin
 class HvdaDocumentController;
 
 /// ARA playback renderer: playback region -> modification -> RenderCache (via the core's handle),
-/// handling region offsets and source rate != host rate (RegionRenderer). Latency 0. In offline
-/// (non-realtime) rendering it waits for the source's analysis and any pending render of the block's
-/// source range before reading, so a bounce never contains stale audio. Withdrawn sample access is
+/// handling region offsets and source rate != host rate. Latency 0. processBlock is
+/// PlaybackBlockProcessor (framework-free, tested in tests/plugin/offline_bounce_test.cpp): in offline
+/// (non-realtime) rendering it waits for the source's analysis and pending renders outside the
+/// processing lock, then blocks on the lock and re-checks, so a bounce reflects the last edit; a failed
+/// wait is logged and counted (ControllerCore::offlineRenderFailures). Withdrawn sample access is
 /// harmless: playback reads only the controller's own copy of the samples, never the host.
 class HvdaPlaybackRenderer : public juce::ARAPlaybackRenderer
 {
@@ -30,7 +32,7 @@ public:
 
 private:
     HvdaDocumentController& owner_;
-    RegionRenderer renderer_;
+    PlaybackBlockProcessor processor_;
     double sampleRate_ = 48000.0;
     int maxBlock_ = 0;
     int numChannels_ = 2;
