@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hvda
@@ -45,6 +46,10 @@ class RenderCache
 public:
     /// `original` is the unprocessed audio of the modification (copied; immutable afterwards).
     explicit RenderCache(AudioBuffer original);
+    /// Shares an immutable original (no copy), so several modifications of one source can share one
+    /// buffer. Must not be null. The cache's timeline is the original's sample timeline: positions map
+    /// 1:1 to source samples (identity TimeMap; the M1 renders never move time).
+    explicit RenderCache(std::shared_ptr<const AudioBuffer> original);
     ~RenderCache();
     RenderCache(const RenderCache&) = delete;
     RenderCache& operator=(const RenderCache&) = delete;
@@ -69,10 +74,24 @@ public:
     /// Marks [s, e) pending; returns an id for endPending().
     uint64_t beginPending(int64_t s, int64_t e);
     void endPending(uint64_t id);
+    /// Outcome of a publish. Superseded: the buffer was valid but every sample of the region is already
+    /// owned by a lexicographically newer render, so nothing changed (not a failure: the newer audio
+    /// is what should play). Rejected: the buffer does not match the region / cache.
+    enum class PublishResult
+    {
+        Published,
+        Superseded,
+        Rejected
+    };
     /// Publishes `rendered` (channels x (end - start) samples) for the region. Parts of the region
     /// already covered by a lexicographically newer (editRev, upstreamRev) render are left alone.
-    /// Returns false (nothing published) when the buffer does not match the region / cache.
-    bool publish(const RenderRegion& region, AudioBuffer&& rendered);
+    PublishResult publishResult(const RenderRegion& region, AudioBuffer&& rendered);
+    /// Same as publishResult() == Published (kept for existing callers): false both when rejected and
+    /// when fully superseded. The scheduler uses publishResult() and treats Superseded as success.
+    bool publish(const RenderRegion& region, AudioBuffer&& rendered)
+    {
+        return publishResult(region, std::move(rendered)) == PublishResult::Published;
+    }
     /// Frees retired snapshots no reader can still hold (no-op while a read is in flight).
     void reclaim();
     /// Number of retired-but-not-yet-freed snapshots (diagnostics / tests).
@@ -104,7 +123,7 @@ private:
 
     void swapIn(std::unique_ptr<const Snapshot> next); ///< caller holds mu_
 
-    const AudioBuffer original_;
+    const std::shared_ptr<const AudioBuffer> original_;
     const int64_t length_;
     const int channels_;
     const double sampleRate_;

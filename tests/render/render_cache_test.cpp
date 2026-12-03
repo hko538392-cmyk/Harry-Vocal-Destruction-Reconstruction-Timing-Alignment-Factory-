@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -652,4 +653,75 @@ TEST_CASE("render_fn_failure_is_contained: a throwing RenderFn never kills the p
     cache.read(1000, ch, 1, 1000);
     CHECK(buf[0] == fillValue(4));
     CHECK(cache.renderedRev(1000, 2000) == 4);
+}
+
+TEST_CASE("render_superseded_is_not_failure: a render fully covered by a newer publish does not fail waitFor", "[render]")
+{
+    const int64_t len = 20000;
+    RenderCache cache(constSource(len));
+    // A newer render already owns [1000, 2000).
+    AudioBuffer newer;
+    fillOut({"m", 1000, 2000, 5, 0}, newer);
+    REQUIRE(cache.publishResult({"m", 1000, 2000, 5, 0}, std::move(newer)) == RenderCache::PublishResult::Published);
+    // Direct API: an older buffer is Superseded (publish() keeps reporting false for it).
+    AudioBuffer older;
+    fillOut({"m", 1000, 2000, 3, 0}, older);
+    AudioBuffer older2 = older;
+    CHECK(cache.publishResult({"m", 1000, 2000, 3, 0}, std::move(older)) == RenderCache::PublishResult::Superseded);
+    CHECK_FALSE(cache.publish({"m", 1000, 2000, 3, 0}, std::move(older2)));
+    // Scheduler with a non-monotone (older) revision: the job's publish is fully superseded, which is
+    // success, so an offline bounce waiting on it does not fail spuriously.
+    RenderScheduler sch(cache, 2, [](const RenderRegion& r, AudioBuffer& out) { fillOut(r, out); });
+    sch.invalidate({"m", 1000, 2000, 3, 0});
+    CHECK(sch.waitFor(1000, 2000, kWait));
+    CHECK(sch.failedJobs() == 0);
+    CHECK(cache.renderedRev(1000, 2000) == 5);
+}
+
+TEST_CASE("render_shared_pool: many schedulers share one fixed set of worker threads", "[render][tsan]")
+{
+    const int64_t len = 20000;
+    std::mutex idsMu;
+    std::vector<std::thread::id> ids;
+    RenderFn fn = [&](const RenderRegion& r, AudioBuffer& out) {
+        {
+            std::lock_guard<std::mutex> lk(idsMu);
+            if (std::find(ids.begin(), ids.end(), std::this_thread::get_id()) == ids.end())
+                ids.push_back(std::this_thread::get_id());
+        }
+        fillOut(r, out);
+    };
+    RenderPool pool(3);
+    {
+        std::vector<std::unique_ptr<RenderCache>> caches;
+        std::vector<std::unique_ptr<RenderScheduler>> schedulers;
+        for (int m = 0; m < 12; ++m)
+        {
+            caches.push_back(std::make_unique<RenderCache>(constSource(len)));
+            schedulers.push_back(std::make_unique<RenderScheduler>(*caches.back(), pool, fn));
+        }
+        CHECK(pool.attachedCount() == 12);
+        for (int m = 0; m < 12; ++m)
+            for (int64_t a = 0; a < len; a += 2500)
+                schedulers[static_cast<size_t>(m)]->invalidate({"m", a, a + 2500, 1 + static_cast<uint64_t>(m), 0});
+        for (int m = 0; m < 12; ++m)
+        {
+            REQUIRE(schedulers[static_cast<size_t>(m)]->waitFor(0, len, kWait));
+            CHECK(caches[static_cast<size_t>(m)]->renderedRev(0, len) == 1 + static_cast<uint64_t>(m));
+        }
+        // Destroy half while the rest keep working.
+        for (int m = 0; m < 6; ++m)
+            schedulers[static_cast<size_t>(m)]->invalidate({"m", 0, len, 100, 0});
+        schedulers.erase(schedulers.begin(), schedulers.begin() + 6);
+        CHECK(pool.attachedCount() == 6);
+        for (auto& s : schedulers)
+        {
+            s->invalidate({"m", 0, len, 200, 0});
+            REQUIRE(s->waitFor(0, len, kWait));
+        }
+        schedulers.clear();
+    }
+    CHECK(pool.attachedCount() == 0);
+    CHECK(pool.workers() == 3);
+    CHECK(ids.size() <= 3); // never workers x schedulers
 }

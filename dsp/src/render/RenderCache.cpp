@@ -42,9 +42,12 @@ struct RenderCache::ReadGuard
     std::atomic<int>& count;
 };
 
-RenderCache::RenderCache(AudioBuffer original)
-    : original_(std::move(original)), length_(static_cast<int64_t>(original_.frames())),
-      channels_(static_cast<int>(original_.data.size())), sampleRate_(original_.sampleRate)
+RenderCache::RenderCache(AudioBuffer original) : RenderCache(std::make_shared<const AudioBuffer>(std::move(original))) {}
+
+RenderCache::RenderCache(std::shared_ptr<const AudioBuffer> original)
+    : original_(original ? std::move(original) : std::make_shared<const AudioBuffer>()),
+      length_(static_cast<int64_t>(original_->frames())), channels_(static_cast<int>(original_->data.size())),
+      sampleRate_(original_->sampleRate)
 {
     current_.store(new Snapshot());
 }
@@ -77,7 +80,7 @@ void RenderCache::read(int64_t pos, float* const* out, int ch, int n) const noex
             std::memset(dst, 0, static_cast<size_t>(lo - reqA) * sizeof(float));
         if (hi < reqB)
             std::memset(dst + (hi - reqA), 0, static_cast<size_t>(reqB - hi) * sizeof(float));
-        const float* orig = original_.data[static_cast<size_t>(c)].data();
+        const float* orig = original_->data[static_cast<size_t>(c)].data();
         const auto& pieces = snap->pieces;
         // First piece ending after lo.
         size_t i = static_cast<size_t>(
@@ -168,15 +171,15 @@ void RenderCache::endPending(uint64_t id)
     swapIn(std::move(next));
 }
 
-bool RenderCache::publish(const RenderRegion& region, AudioBuffer&& rendered)
+RenderCache::PublishResult RenderCache::publishResult(const RenderRegion& region, AudioBuffer&& rendered)
 {
     if (region.start < 0 || region.end > length_ || region.start >= region.end)
-        return false;
+        return PublishResult::Rejected;
     if (static_cast<int>(rendered.data.size()) != channels_)
-        return false;
+        return PublishResult::Rejected;
     for (const auto& ch : rendered.data)
         if (static_cast<int64_t>(ch.size()) != region.end - region.start)
-            return false;
+            return PublishResult::Rejected;
 
     auto payload = std::make_shared<Payload>();
     payload->start = region.start;
@@ -201,7 +204,7 @@ bool RenderCache::publish(const RenderRegion& region, AudioBuffer&& rendered)
         accepted.swap(rest);
     }
     if (accepted.empty())
-        return false;
+        return PublishResult::Superseded;
 
     // Existing pieces minus what the new render replaces, plus the new pieces.
     std::vector<Piece> merged;
@@ -237,7 +240,7 @@ bool RenderCache::publish(const RenderRegion& region, AudioBuffer&& rendered)
     std::sort(merged.begin(), merged.end(), [](const Piece& a, const Piece& b) { return a.start < b.start; });
     next->pieces = std::move(merged);
     swapIn(std::move(next));
-    return true;
+    return PublishResult::Published;
 }
 
 void RenderCache::reclaim()

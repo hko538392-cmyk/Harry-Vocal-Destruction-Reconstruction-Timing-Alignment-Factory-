@@ -1,0 +1,300 @@
+#pragma once
+
+#include <hvda/engine/Maps.h>
+#include <hvda/model/DocumentModel.h>
+#include <hvda/model/Edit.h>
+#include <hvda/model/SessionState.h>
+#include <hvda/persist/SessionMirror.h>
+#include <hvda/persist/StateCodec.h>
+#include <hvda/plugin/RtSlot.h>
+#include <hvda/plugin/SourceAnalysis.h>
+#include <hvda/render/RenderCache.h>
+#include <hvda/render/RenderScheduler.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+// Framework-free core of the HVDA Editor ARA document controller. The JUCE/ARA classes in
+// plugin/editor are thin shells that translate ARA callbacks into the calls below, so everything that
+// can go wrong with persistence, analysis and rendering is testable without an ARA host (the ARA
+// TestHost cannot be built with the Command Line Tools; see tests/plugin).
+//
+// No-record rule: a source is read, hashed and analysed in the background as soon as the host enables
+// sample access; nothing waits for user action. Progress is reported per source (every playback region
+// of a source shows that source's progress).
+//
+// Threading. All model state is guarded by one mutex (never taken on the audio thread). The audio
+// thread only touches ModHandle::render (an RtSlot). Analysis runs on `analysisWorkers` threads; all
+// renders of all modifications share ONE RenderPool of `renderWorkers` threads. Sources are read into
+// one shared immutable buffer per source; every modification of that source renders from (and falls
+// back to) that buffer without copying it. Positions are source samples (identity TimeMap in M1).
+
+namespace hvda::plugin
+{
+/// Host sample access for one audio source (the ARA shell wraps juce::ARAAudioSourceReader; tests use
+/// a fake). Called only from analysis workers, one call at a time per source, and never after
+/// ControllerCore::sampleAccessChanged(id, false, ...) has returned.
+class SourceReader
+{
+public:
+    virtual ~SourceReader() = default;
+    /// Reads `n` frames starting at `start` into planar out[0..channels). False on failure.
+    virtual bool read(int64_t start, int64_t n, float* const* out, int channels) = 0;
+};
+
+struct SourceDesc
+{
+    std::string persistentId;
+    double sampleRate = 48000.0;
+    int channels = 1;
+    int64_t length = 0;
+};
+
+enum class AnalysisState
+{
+    WaitingForAccess, ///< no sample access yet (or it was withdrawn mid-read)
+    Queued,
+    Reading,
+    Analysing,
+    Ready,
+    Failed
+};
+
+struct SourceStatus
+{
+    AnalysisState state = AnalysisState::WaitingForAccess;
+    float progress = 0.0f;
+    bool audioLoaded = false;
+    bool hashKnown = false;
+    bool hashMismatch = false;
+    uint64_t loads = 0; ///< completed sample reads of this source (re-requests count)
+};
+
+/// Why a mirror recovery is being offered. Flags.
+enum RecoveryReason : uint32_t
+{
+    kRecoveryNone = 0,
+    kRecoveryDecodeFailed = 1u << 0, ///< host blob did not decode (checksum, truncation, malformed, future)
+    kRecoveryMirrorNewer = 1u << 1,  ///< the crash mirror holds a newer revision than the host blob
+    kRecoveryHashMismatch = 1u << 2  ///< a source's content differs from the hash stored in the blob
+};
+
+struct RestoreReport
+{
+    DecodeStatus status = DecodeStatus::Truncated;
+    bool applied = false;          ///< the blob's edits were applied
+    bool recoveryAvailable = false; ///< ControllerCore::recoveryAvailable() after this restore
+    uint32_t reasons = kRecoveryNone;
+    size_t modificationsRestored = 0;
+};
+
+/// Archive-ID remapping for restore: archived persistent id -> id of the live object to restore into,
+/// or nullopt when that object is not to be restored (ARA restore filter).
+struct RestoreMapping
+{
+    std::function<std::optional<std::string>(const std::string&)> modification;
+    std::function<std::optional<std::string>(const std::string&)> source;
+};
+
+/// What a render job sees (the default RenderFn renders with renderUnit over `inputs`).
+struct RenderJobInputs
+{
+    const AnalysedSource* source = nullptr;
+    PitchMap pitch;
+};
+using RenderOverride = std::function<void(const RenderJobInputs&, const RenderRegion&, AudioBuffer&)>;
+
+/// Per-modification render state published to the audio thread.
+struct ModRender
+{
+    std::shared_ptr<const AudioBuffer> audio;          ///< the source's shared samples
+    std::shared_ptr<const AnalysedSource> analysis;    ///< null until analysed
+    std::unique_ptr<RenderCache> cache;
+    std::mutex inputsMu;                               ///< guards pitch (RenderFn vs writers)
+    std::shared_ptr<const PitchMap> pitch;
+    std::unique_ptr<RenderScheduler> scheduler;        ///< declared last: destroyed (joined) first
+    ~ModRender();
+};
+
+/// One modification as the audio thread sees it. Lives as long as the ARA modification.
+class ModHandle
+{
+public:
+    ModHandle(std::string id, std::string sourceId) : id_(std::move(id)), sourceId_(std::move(sourceId)) {}
+    const std::string& id() const noexcept { return id_; }
+    const std::string& sourceId() const noexcept { return sourceId_; }
+
+    /// Audio thread: pins the current render state (null until the source's samples are loaded).
+    RtSlot<ModRender>::Guard acquire() const noexcept { return render_.acquire(); }
+
+private:
+    friend class ControllerCore;
+    const std::string id_, sourceId_;
+    RtSlot<ModRender> render_;
+};
+
+class ControllerCore
+{
+public:
+    struct Config
+    {
+        /// Crash mirror root (empty: no mirror). fs / clock default to POSIX / steady when null.
+        std::filesystem::path mirrorRoot;
+        FileSystem* fs = nullptr;
+        const Clock* clock = nullptr;
+        std::chrono::milliseconds mirrorDebounce{250};
+        int renderWorkers = 4;
+        int analysisWorkers = 2;
+        int64_t readChunkFrames = 1 << 16;
+        /// Replaces renderUnit (tests: slow or instrumented renders).
+        RenderOverride renderOverride;
+        /// Called from any thread (analysis worker or caller) after a source's status / progress changed.
+        /// The core holds no lock while calling it.
+        std::function<void(const std::string& sourceId)> onSourceStatus;
+        /// Called (no lock held) after an edit / undo / redo / restore changed a modification's audio.
+        std::function<void(const std::string& modId)> onModificationChanged;
+    };
+
+    explicit ControllerCore(Config cfg);
+    ~ControllerCore();
+    ControllerCore(const ControllerCore&) = delete;
+    ControllerCore& operator=(const ControllerCore&) = delete;
+
+    // ---- ARA model (host / message thread) ----
+    void sourceCreated(const SourceDesc& desc);
+    void sourceDestroyed(const std::string& sourceId);
+    /// willEnableAudioSourceSamplesAccess(enable = false) / didEnable(true). Enabling queues the
+    /// background read + hash + analysis when the source is not loaded yet (No-record rule).
+    /// Disabling returns only once no read of this source is in progress.
+    void sampleAccessChanged(const std::string& sourceId, bool enabled, std::shared_ptr<SourceReader> reader);
+    /// The host changed the source's samples (#30): the loaded copy and analysis are dropped (affected
+    /// modifications play silence instead of stale audio), the hash expectation is cleared, and the
+    /// source is re-read as soon as sample access allows.
+    void sourceContentChanged(const std::string& sourceId);
+    /// Host or user asked for (re-)analysis: queues it if not loaded/analysed.
+    void requestAnalysis(const std::string& sourceId);
+
+    std::shared_ptr<ModHandle> modificationCreated(const std::string& modId, const std::string& sourceId,
+                                                   const std::optional<std::string>& cloneOf);
+    void modificationDestroyed(const std::string& modId);
+
+    // ---- edits (editor, debug hook) ----
+    /// Appends `op` to the modification's (shared) edit list; re-renders the affected spans of every
+    /// modification sharing it. Returns the op's seq, 0 for an unknown modification.
+    uint64_t applyEdit(const std::string& modId, EditOp op);
+    bool undo(const std::string& modId);
+    bool redo(const std::string& modId);
+    /// ARA isAudioModificationPreservingAudioSourceSignal: true while the modification has no edits.
+    bool isPreservingSourceSignal(const std::string& modId) const;
+
+    // ---- persistence ----
+    /// Encodes the modifications accepted by `includeModification` (all when null). Never depends on an
+    /// editor; holds the model lock only for the snapshot.
+    std::vector<uint8_t> store(const std::function<bool(const std::string&)>& includeModification = {});
+    /// Restores a host blob. Never computes content hashes (they are compared once the background read
+    /// computes them). On decode failure, a newer mirror revision or a hash mismatch, live edits are KEPT
+    /// (never dropped) and recoveryAvailable() becomes true.
+    RestoreReport restore(const uint8_t* data, size_t size, const RestoreMapping& mapping);
+    bool recoveryAvailable() const;
+    uint32_t recoveryReasons() const;
+    /// The mirror state on offer (captured at restore time, so later mirror writes cannot lose it).
+    std::optional<SessionState> recoveryCandidate() const;
+    /// Applies the recovery candidate (identity ids) and clears the offer. False if there is none.
+    bool acceptRecovery();
+    void dismissRecovery();
+    /// HVDA_DEBUG_CORRUPT_NEXT_STORE: the next store() flips one payload byte (checksum then fails).
+    void corruptNextStore();
+
+    /// Message-thread timer: feeds the crash mirror and frees retired render state.
+    void tick();
+    /// Writes any pending mirror state now (session end).
+    void flushMirror();
+
+    // ---- queries ----
+    SourceStatus sourceStatus(const std::string& sourceId) const;
+    std::vector<CrudeNote> notesFor(const std::string& modId) const;
+    std::optional<SessionState> snapshot() const;
+    uint64_t revision() const;
+    size_t modificationCount() const;
+    std::optional<std::array<uint8_t, 16>> sessionKey() const;
+    RenderPool& renderPool() noexcept { return *pool_; }
+
+    // ---- rendering ----
+    /// Offline bounce (isNonRealtime): waits until the modification's source is loaded and, if it has
+    /// edits, analysed, then until no render overlaps [s, e) (source samples). False on timeout or a
+    /// failed render. Never call from a realtime audio thread.
+    bool waitForRender(const ModHandle& mod, int64_t s, int64_t e, std::chrono::milliseconds timeout);
+    /// A/B audition (editor renderer): while set, playback reads the original samples.
+    void setAuditionOriginal(bool on) noexcept { auditionOriginal_.store(on); }
+    bool auditionOriginal() const noexcept { return auditionOriginal_.load(); }
+    /// Tests: blocks until no analysis job is queued or running (or the timeout expires).
+    bool waitForAnalysisIdle(std::chrono::milliseconds timeout);
+
+private:
+    struct Source
+    {
+        SourceDesc desc;
+        std::mutex readerMu; ///< held by a worker for each read call
+        std::shared_ptr<SourceReader> reader; ///< guarded by readerMu
+        std::atomic<uint64_t> gen{0};          ///< bumped on content change / destroy: cancels jobs
+        std::atomic<float> progress{0.0f};
+        std::atomic<bool> readable{false}; ///< cleared before a withdrawal waits on readerMu: no new read starts
+        AnalysisState state = AnalysisState::WaitingForAccess;
+        bool hasReader = false, queued = false, running = false, requeue = false, destroyed = false;
+        std::shared_ptr<const AudioBuffer> audio;
+        std::shared_ptr<const AnalysedSource> analysis;
+        std::optional<ContentHash> hash, expectedHash;
+        bool hashMismatch = false;
+        uint64_t loads = 0;
+    };
+
+    void requestLocked(const std::shared_ptr<Source>& s);
+    void analysisLoop();
+    void runJob(const std::string& sourceId);
+    void publishRenderLocked(ModHandle& h, const std::shared_ptr<Source>& s);
+    void refreshModLocked(const std::string& modId, int64_t a, int64_t b, bool whole);
+    void refreshGroupLocked(const std::string& modId, int64_t a, int64_t b, bool whole);
+    std::shared_ptr<const PitchMap> pitchMapLocked(const std::string& modId, const AnalysedSource& an) const;
+    void updateSessionKeyLocked();
+    void notifySource(const std::string& id) const;
+    void notifyMod(const std::string& id) const;
+    void reclaimAll();
+    std::optional<SessionState> snapshotLocked(const std::function<bool(const std::string&)>& include) const;
+
+    Config cfg_;
+    std::unique_ptr<FileSystem> ownFs_;
+    std::unique_ptr<Clock> ownClock_;
+    std::unique_ptr<SessionMirror> mirror_;
+    std::unique_ptr<RenderPool> pool_;
+
+    mutable std::mutex mu_;
+    std::condition_variable stateCv_;
+    mutable DocumentModel model_; ///< editsFor() is non-const; reads under mu_ only
+    std::map<std::string, std::shared_ptr<Source>> sources_;
+    std::map<std::string, std::shared_ptr<ModHandle>> mods_;
+    std::optional<std::array<uint8_t, 16>> sessionKey_;
+    uint32_t recoveryReasons_ = kRecoveryNone;
+    std::optional<SessionState> recoveryCandidate_;
+    bool corruptNextStore_ = false;
+    bool mirrorDirty_ = false;
+    std::atomic<bool> auditionOriginal_{false};
+
+    std::deque<std::string> queue_;
+    std::condition_variable queueCv_;
+    int activeJobs_ = 0;
+    bool stopping_ = false;
+    std::vector<std::thread> workers_;
+};
+} // namespace hvda::plugin
