@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <hvda/plugin/AraShellAdapter.h>
 #include <hvda/plugin/ControllerCore.h>
 
 #include <atomic>
@@ -11,27 +12,23 @@
 #include <string>
 
 // HVDA Editor ARA document controller: a thin shell over hvda::plugin::ControllerCore (which owns the
-// DocumentModel, persistence, background analysis and the shared render pool). Every ARA callback is
-// translated to a core call keyed by ARA persistent IDs; nothing here holds model state of its own.
+// DocumentModel, persistence, background analysis and the shared render pool). Every model-graph
+// callback is forwarded unchanged to hvda::plugin::AraShellAdapter, which owns the ARA ordering rules
+// (clones get no didAdd in ARA 2.2; persistent ids may change) and is tested by replaying ARA call
+// sequences (tests/plugin/shell_lifecycle_test.cpp).
 
 namespace hvda::plugin
 {
 /// ARA audio modification carrying the core's per-modification handle (what the playback renderer
-/// reads on the audio thread). The handle is attached once the host has set the persistent ID.
+/// reads on the audio thread). Both fields mirror AraShellAdapter and are written on the message thread
+/// inside the host's editing cycle (processing lock held for writing).
 class HvdaAudioModification : public juce::ARAAudioModification
 {
 public:
-    HvdaAudioModification(juce::ARAAudioSource* source, ARA::ARAAudioModificationHostRef hostRef,
-                          const juce::ARAAudioModification* cloneOf)
-        : juce::ARAAudioModification(source, hostRef, cloneOf)
-    {
-        if (cloneOf != nullptr)
-            clonedFrom = std::string(cloneOf->getPersistentID());
-    }
+    using juce::ARAAudioModification::ARAAudioModification;
 
-    std::shared_ptr<ModHandle> handle;      ///< set on the message thread before any renderer sees it
-    std::optional<std::string> clonedFrom; ///< persistent ID of the modification this was cloned from
-    std::string registeredId;              ///< the ID the core knows this modification by
+    std::shared_ptr<ModHandle> handle; ///< null until registered (first callback carrying the persistent id)
+    std::string registeredId;          ///< the id the core knows this modification by (follows id changes)
 };
 
 class HvdaDocumentController : public juce::ARADocumentControllerSpecialisation, private juce::Timer
@@ -68,6 +65,7 @@ protected:
     void willEnableAudioSourceSamplesAccess(juce::ARAAudioSource* source, bool enable) override;
     void didEnableAudioSourceSamplesAccess(juce::ARAAudioSource* source, bool enable) override;
     void doUpdateAudioSourceContent(juce::ARAAudioSource* source, juce::ARAContentUpdateScopes scopeFlags) override;
+    void didUpdateAudioModificationProperties(juce::ARAAudioModification* mod) override;
     void didAddAudioModificationToAudioSource(juce::ARAAudioSource*, juce::ARAAudioModification* mod) override;
     void willDestroyAudioModification(juce::ARAAudioModification* mod) override;
 
@@ -91,10 +89,11 @@ protected:
 
 private:
     void timerCallback() override;
-    void registerSource(juce::ARAAudioSource* source);
-    void registerModification(HvdaAudioModification* mod);
+    void syncModification(juce::ARAAudioModification* mod);
+    std::string sourceId(const ARA::PlugIn::AudioSource* source) const;
 
     std::unique_ptr<ControllerCore> core_;
+    std::unique_ptr<AraShellAdapter> ara_;
     juce::ReadWriteLock processingLock_;
     std::atomic<bool> statusDirty_{true};
     std::mutex changedMu_;

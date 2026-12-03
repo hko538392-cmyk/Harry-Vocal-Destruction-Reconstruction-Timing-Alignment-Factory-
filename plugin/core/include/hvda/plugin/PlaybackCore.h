@@ -2,7 +2,9 @@
 
 #include <hvda/plugin/ControllerCore.h>
 
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace hvda::plugin
@@ -51,5 +53,62 @@ private:
     int capacity_ = 0; ///< scratch frames per channel
     std::vector<std::vector<float>> scratch_;
     std::vector<float*> ptrs_;
+};
+/// The document's processing lock as the playback path sees it (juce::ReadWriteLock in the shell: the
+/// host's editing cycle holds the write side, and a pending writer makes tryEnterRead fail).
+class ProcessingLock
+{
+public:
+    virtual ~ProcessingLock() = default;
+    virtual bool tryEnterRead() noexcept = 0;
+    virtual void enterRead() noexcept = 0;
+    virtual void exitRead() noexcept = 0;
+};
+
+/// One playback region of a block, as collected from the ARA graph.
+struct BlockRegion
+{
+    std::shared_ptr<ModHandle> mod;
+    RegionTiming timing;
+    double sourceRate = 0.0;
+};
+
+/// Lists the renderer's playback regions. Called only with the processing lock held for reading.
+class RegionSource
+{
+public:
+    virtual ~RegionSource() = default;
+    virtual void collect(std::vector<BlockRegion>& out) = 0;
+};
+
+/// The ARA playback renderer's processBlock, framework-free (the JUCE shell only adapts types).
+///
+/// Realtime: try-locks for reading; while the host edits, the block is silent (never blocks).
+/// Offline (bounce): waits for every region's pending analysis / renders WITHOUT holding the lock
+/// (edits can land meanwhile), then takes the lock blocking and re-checks under it, waiting again if an
+/// edit invalidated something in the meantime, so the bounce reflects the last edit. A failed or
+/// timed-out wait still renders what is ready, returns WaitFailed and counts
+/// ControllerCore::noteOfflineRenderFailure() (readable by the UI).
+class PlaybackBlockProcessor
+{
+public:
+    enum class Result
+    {
+        Rendered,
+        Locked,    ///< realtime block skipped (silent): the host is editing
+        WaitFailed ///< offline: a wait failed or timed out; whatever was ready was rendered
+    };
+
+    void prepare(int maxBlock, int outChannels, size_t maxRegions = 64);
+    /// Clears out[0..outChannels) x n, then renders every region overlapping [blockStart, blockStart + n).
+    Result process(ControllerCore& core, ProcessingLock& lock, RegionSource& regions, bool realtime, int64_t blockStart,
+                   int n, float* const* out, int outChannels,
+                   std::chrono::milliseconds offlineTimeout = std::chrono::seconds(60)) noexcept;
+
+private:
+    void renderLocked(bool original, int64_t blockStart, int n, float* const* out, int outChannels) noexcept;
+
+    RegionRenderer renderer_;
+    std::vector<BlockRegion> regions_;
 };
 } // namespace hvda::plugin

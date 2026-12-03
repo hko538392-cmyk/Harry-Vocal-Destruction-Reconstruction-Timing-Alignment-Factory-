@@ -104,12 +104,14 @@ HvdaDocumentController::HvdaDocumentController(const ARA::PlugIn::PlugInEntry* e
         changedMods_.insert(id);
     };
     core_ = std::make_unique<ControllerCore>(std::move(cfg));
+    ara_ = std::make_unique<AraShellAdapter>(*core_);
     startTimerHz(20);
 }
 
 HvdaDocumentController::~HvdaDocumentController()
 {
     stopTimer();
+    ara_.reset();
     core_.reset(); // joins analysis workers, flushes the mirror, frees render state
 }
 
@@ -120,8 +122,10 @@ juce::ARAAudioModification* HvdaDocumentController::doCreateAudioModification(ju
                                                                              ARA::ARAAudioModificationHostRef hostRef,
                                                                              const juce::ARAAudioModification* cloneOf) noexcept
 {
-    // Properties (the persistent ID) arrive after creation: registered in didAddAudioModificationToAudioSource.
-    return new HvdaAudioModification(audioSource, hostRef, cloneOf);
+    // Properties (the persistent id) arrive after creation: registered in didUpdateAudioModificationProperties.
+    auto* mod = new HvdaAudioModification(audioSource, hostRef, cloneOf);
+    ara_->modificationCreated(mod, audioSource, cloneOf);
+    return mod;
 }
 
 void HvdaDocumentController::willBeginEditing(juce::ARADocument*)
@@ -134,74 +138,84 @@ void HvdaDocumentController::didEndEditing(juce::ARADocument*)
     processingLock_.exitWrite();
 }
 
-void HvdaDocumentController::registerSource(juce::ARAAudioSource* source)
+std::string HvdaDocumentController::sourceId(const ARA::PlugIn::AudioSource* source) const
 {
-    core_->sourceCreated(descOf(source));
-    if (source->isSampleAccessEnabled())
-        core_->sampleAccessChanged(source->getPersistentID(), true, std::make_shared<AraSourceReader>(source));
+    return ara_->sourceId(static_cast<const juce::ARAAudioSource*>(source));
 }
+
+namespace
+{
+AraShellAdapter::ReaderFactory readerFor(const juce::ARAAudioSource* source)
+{
+    return [source] { return std::make_shared<AraSourceReader>(source); };
+}
+} // namespace
 
 void HvdaDocumentController::didAddAudioSourceToDocument(juce::ARADocument*, juce::ARAAudioSource* source)
 {
-    registerSource(source);
+    ara_->sourceAdded(source, descOf(source), source->isSampleAccessEnabled(), readerFor(source));
 }
 
 void HvdaDocumentController::willDestroyAudioSource(juce::ARAAudioSource* source)
 {
-    core_->sourceDestroyed(source->getPersistentID());
+    ara_->sourceWillDestroy(source);
     analysing_.erase(source);
     notesAnnounced_.erase(source);
 }
 
 void HvdaDocumentController::didUpdateAudioSourceProperties(juce::ARAAudioSource* source)
 {
-    const SourceDesc d = descOf(source);
-    const SourceStatus before = core_->sourceStatus(d.persistentId);
-    core_->sourceCreated(d); // updates the description
-    if (before.audioLoaded)
-        core_->sourceContentChanged(d.persistentId); // format may have changed: re-read
+    // Also fires inside createAudioSource (before didAdd). Name-only changes are ignored; an id change
+    // rekeys; a rate / channel / length change re-reads.
+    ara_->sourcePropertiesUpdated(source, descOf(source), source->isSampleAccessEnabled(), readerFor(source));
 }
 
 void HvdaDocumentController::willEnableAudioSourceSamplesAccess(juce::ARAAudioSource* source, bool enable)
 {
     if (!enable) // returns once no read is in flight; the host reader is destroyed before access goes
-        core_->sampleAccessChanged(source->getPersistentID(), false, nullptr);
+        ara_->sourceAccessWillDisable(source);
 }
 
 void HvdaDocumentController::didEnableAudioSourceSamplesAccess(juce::ARAAudioSource* source, bool enable)
 {
     if (enable) // No-record rule: this alone starts the background read, hash and analysis
-        core_->sampleAccessChanged(source->getPersistentID(), true, std::make_shared<AraSourceReader>(source));
+        ara_->sourceAccessEnabled(source, readerFor(source));
 }
 
 void HvdaDocumentController::doUpdateAudioSourceContent(juce::ARAAudioSource* source, juce::ARAContentUpdateScopes scopeFlags)
 {
     if (!scopeFlags.affectSamples())
         return; // includes our own notes-content notifications
-    core_->sourceContentChanged(source->getPersistentID()); // #30: re-requested as soon as access allows
-    if (source->isSampleAccessEnabled())
-        core_->sampleAccessChanged(source->getPersistentID(), true, std::make_shared<AraSourceReader>(source));
+    ara_->sourceSamplesChanged(source, source->isSampleAccessEnabled(), readerFor(source)); // #30
     notesAnnounced_[source] = false;
 }
 
-void HvdaDocumentController::registerModification(HvdaAudioModification* mod)
+void HvdaDocumentController::syncModification(juce::ARAAudioModification* mod)
 {
-    mod->registeredId = mod->getPersistentID();
-    auto* source = mod->getAudioSource();
-    mod->handle = core_->modificationCreated(mod->registeredId, source->getPersistentID(), mod->clonedFrom);
+    auto* m = static_cast<HvdaAudioModification*>(mod);
+    m->handle = ara_->handle(mod);
+    m->registeredId = ara_->modificationId(mod);
+}
+
+void HvdaDocumentController::didUpdateAudioModificationProperties(juce::ARAAudioModification* mod)
+{
+    // The only registration point for clones (ARA 2.2 sends them no didAdd); also id changes.
+    ara_->modificationPropertiesUpdated(mod, mod->getPersistentID());
+    syncModification(mod);
 }
 
 void HvdaDocumentController::didAddAudioModificationToAudioSource(juce::ARAAudioSource*, juce::ARAAudioModification* mod)
 {
-    registerModification(static_cast<HvdaAudioModification*>(mod));
+    ara_->modificationAdded(mod, mod->getPersistentID());
+    syncModification(mod);
 }
 
 void HvdaDocumentController::willDestroyAudioModification(juce::ARAAudioModification* mod)
 {
-    auto* m = static_cast<HvdaAudioModification*>(mod);
-    core_->modificationDestroyed(m->registeredId);
+    const std::string id = ara_->modificationId(mod);
+    ara_->modificationWillDestroy(mod);
     std::lock_guard<std::mutex> lk(changedMu_);
-    changedMods_.erase(m->registeredId);
+    changedMods_.erase(id);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -216,18 +230,22 @@ bool HvdaDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream& in
         if (input.failed())
             return false;
         RestoreMapping map;
-        map.modification = [filter](const std::string& id) -> std::optional<std::string> {
+        map.filtered = filter != nullptr;
+        // Live objects are named by the id the core knows them by (it follows persistent-id changes).
+        map.modification = [this, filter](const std::string& id) -> std::optional<std::string> {
             if (filter == nullptr)
                 return id;
             if (auto* m = filter->getAudioModificationToRestoreStateWithID<juce::ARAAudioModification>(id.c_str()))
-                return std::string(m->getPersistentID());
+                if (auto live = ara_->modificationId(m); !live.empty())
+                    return live;
             return std::nullopt;
         };
-        map.source = [filter](const std::string& id) -> std::optional<std::string> {
+        map.source = [this, filter](const std::string& id) -> std::optional<std::string> {
             if (filter == nullptr)
                 return id;
             if (auto* s = filter->getAudioSourceToRestoreStateWithID<juce::ARAAudioSource>(id.c_str()))
-                return std::string(s->getPersistentID());
+                if (auto live = ara_->sourceId(s); !live.empty())
+                    return live;
             return std::nullopt;
         };
         const RestoreReport rep = core_->restore(static_cast<const uint8_t*>(block.getData()), block.getSize(), map);
@@ -258,7 +276,7 @@ bool HvdaDocumentController::doStoreObjectsToStream(juce::ARAOutputStream& outpu
         {
             auto ids = std::make_shared<std::set<std::string>>();
             for (const auto* m : filter->getAudioModificationsToStore<juce::ARAAudioModification>())
-                ids->insert(m->getPersistentID());
+                ids->insert(ara_->modificationId(m));
             include = [ids](const std::string& id) { return ids->count(id) != 0; };
         }
 #if HVDA_DEBUG_CORRUPT_NEXT_STORE
@@ -281,7 +299,7 @@ bool HvdaDocumentController::doStoreObjectsToStream(juce::ARAOutputStream& outpu
 
 bool HvdaDocumentController::doIsAudioSourceContentAvailable(const ARA::PlugIn::AudioSource* audioSource, ARA::ARAContentType type)
 {
-    return type == ARA::kARAContentTypeNotes && core_->sourceStatus(audioSource->getPersistentID()).state == AnalysisState::Ready;
+    return type == ARA::kARAContentTypeNotes && core_->sourceStatus(sourceId(audioSource)).state == AnalysisState::Ready;
 }
 
 ARA::ARAContentGrade HvdaDocumentController::doGetAudioSourceContentGrade(const ARA::PlugIn::AudioSource*, ARA::ARAContentType)
@@ -304,12 +322,12 @@ ARA::PlugIn::ContentReader* HvdaDocumentController::doCreateAudioSourceContentRe
 
 bool HvdaDocumentController::doIsAudioSourceContentAnalysisIncomplete(const ARA::PlugIn::AudioSource* audioSource, ARA::ARAContentType type)
 {
-    return type == ARA::kARAContentTypeNotes && core_->sourceStatus(audioSource->getPersistentID()).state != AnalysisState::Ready;
+    return type == ARA::kARAContentTypeNotes && core_->sourceStatus(sourceId(audioSource)).state != AnalysisState::Ready;
 }
 
 void HvdaDocumentController::doRequestAudioSourceContentAnalysis(ARA::PlugIn::AudioSource* audioSource, std::vector<ARA::ARAContentType> const&)
 {
-    core_->requestAnalysis(audioSource->getPersistentID()); // already automatic; this only re-queues
+    core_->requestAnalysis(sourceId(audioSource)); // already automatic; this only re-queues
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -352,7 +370,7 @@ void HvdaDocumentController::timerCallback()
     {
         if (statusDirty)
         {
-            const SourceStatus st = core_->sourceStatus(source->getPersistentID());
+            const SourceStatus st = core_->sourceStatus(sourceId(source));
             const bool running = st.state == AnalysisState::Queued || st.state == AnalysisState::Reading
                                  || st.state == AnalysisState::Analysing;
             bool& announced = analysing_[source];

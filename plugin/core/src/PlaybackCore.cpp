@@ -149,4 +149,100 @@ bool RegionRenderer::render(const ModHandle& mod, const RegionTiming& t, int64_t
     }
     return true;
 }
+
+// ---------------------------------------------------------------------------------------------
+// PlaybackBlockProcessor
+
+void PlaybackBlockProcessor::prepare(int maxBlock, int outChannels, size_t maxRegions)
+{
+    renderer_.prepare(maxBlock, outChannels);
+    regions_.clear();
+    regions_.reserve(maxRegions);
+}
+
+void PlaybackBlockProcessor::renderLocked(bool original, int64_t blockStart, int n, float* const* out, int outChannels) noexcept
+{
+    for (const BlockRegion& r : regions_)
+        if (r.mod)
+            renderer_.render(*r.mod, r.timing, blockStart, n, out, outChannels, true, original);
+}
+
+PlaybackBlockProcessor::Result PlaybackBlockProcessor::process(ControllerCore& core, ProcessingLock& lock, RegionSource& regions,
+                                                               bool realtime, int64_t blockStart, int n, float* const* out,
+                                                               int outChannels, std::chrono::milliseconds offlineTimeout) noexcept
+{
+    for (int c = 0; c < outChannels; ++c)
+        std::memset(out[c], 0, static_cast<size_t>(std::max(0, n)) * sizeof(float));
+    if (n <= 0)
+        return Result::Rendered;
+
+    if (realtime)
+    {
+        // Model edits hold the write side; never block the audio thread on them.
+        if (!lock.tryEnterRead())
+            return Result::Locked;
+        regions_.clear();
+        regions.collect(regions_);
+        renderLocked(core.auditionOriginal(), blockStart, n, out, outChannels);
+        regions_.clear(); // drop the handle references inside the lock
+        lock.exitRead();
+        return Result::Rendered;
+    }
+
+    // Offline: wait outside the lock, verify under it; repeat until ready, failed or out of time.
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + offlineTimeout;
+    const auto rangeOf = [&](const BlockRegion& r) {
+        return RegionRenderer::sourceRangeFor(r.timing, r.sourceRate, blockStart, n);
+    };
+    bool failed = false;
+    std::vector<BlockRegion> pending; // swapped with regions_ (no allocation, nothing can throw)
+    for (;;)
+    {
+        lock.enterRead();
+        regions_.clear();
+        regions.collect(regions_);
+        bool ready = true;
+        if (!failed)
+            for (const BlockRegion& r : regions_)
+            {
+                const auto [s, e] = rangeOf(r);
+                if (r.mod && e > s && !core.waitForRender(*r.mod, s, e, std::chrono::milliseconds(0)))
+                {
+                    ready = false;
+                    break;
+                }
+            }
+        if (ready || failed)
+        {
+            renderLocked(core.auditionOriginal(), blockStart, n, out, outChannels);
+            regions_.clear();
+            lock.exitRead();
+            break;
+        }
+        pending.swap(regions_); // the handles stay valid while we wait without the lock
+        lock.exitRead();
+        for (const BlockRegion& r : pending)
+        {
+            const auto [s, e] = rangeOf(r);
+            if (!r.mod || e <= s)
+                continue;
+            const auto now = Clock::now();
+            if (now >= deadline
+                || !core.waitForRender(*r.mod, s, e, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)))
+            {
+                failed = true;
+                break;
+            }
+        }
+        pending.clear();
+        pending.swap(regions_);
+    }
+    if (failed)
+    {
+        core.noteOfflineRenderFailure();
+        return Result::WaitFailed;
+    }
+    return Result::Rendered;
+}
 } // namespace hvda::plugin

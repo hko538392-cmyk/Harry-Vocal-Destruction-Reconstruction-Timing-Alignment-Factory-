@@ -20,6 +20,13 @@ struct SessionState;
 /// Maps a persistent id stored in a SessionState to the id the host uses now.
 using IdRemap = std::function<std::string(const std::string&)>;
 
+/// Separate remaps for the two persistent-id namespaces (a source and a modification may share an id).
+struct IdRemaps
+{
+    IdRemap modification;
+    IdRemap source;
+};
+
 struct ModificationState
 {
     std::string modPersistentId, sourcePersistentId, sharedGroupId;
@@ -44,6 +51,14 @@ public:
     const std::string& sharedGroupId(const std::string& id) const;
     const std::string& sourceId(const std::string& id) const;
 
+    /// The host changed a modification's persistent id: the modification keeps its group and edits.
+    /// False (nothing changed) if `from` is unknown or `to` is already taken.
+    bool renameModification(const std::string& from, const std::string& to);
+    /// The host changed a source's persistent id: every modification of it follows.
+    void renameSource(const std::string& from, const std::string& to);
+    /// Raises revision() to at least `r` (never lowers it).
+    void advanceRevisionTo(uint64_t r);
+
     /// Moves the modification into a fresh group holding a copy of its current edits.
     void makeUnique(const std::string& id);
 
@@ -61,6 +76,8 @@ public:
     /// for the others). If the group id is live but unrelated, the restored modification gets a fresh
     /// group holding the restored edits.
     void restore(const SessionState& state, const IdRemap& remap, const std::function<bool(const std::string&)>& filter);
+    /// As above, with separate modification / source remaps (null members: identity).
+    void restore(const SessionState& state, const IdRemaps& remaps, const std::function<bool(const std::string&)>& filter);
 
     static constexpr uint32_t kSchemaVersion = 1;
 
