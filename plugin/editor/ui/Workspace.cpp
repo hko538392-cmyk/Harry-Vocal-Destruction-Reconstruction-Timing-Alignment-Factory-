@@ -48,6 +48,7 @@ void Workspace::setBackend(WorkspaceBackend* backend)
         cancel_ = std::make_shared<std::atomic<bool>>(false);
         pendingJobs_.store(0);
     }
+    ++epoch_; // completions already queued for the old backend must not touch the counter or the new tracks
     backend_ = backend;
     tracks_.clear();
     lastGeneration_ = 0;
@@ -479,12 +480,13 @@ void Workspace::startDerivedJobs()
             pendingJobs_.fetch_add(1);
             auto analysis = m.snap.analysis;
             auto cancel = cancel_;
-            pool_.addJob([self, id, analysis, cancel] {
+            const uint64_t epoch = epoch_;
+            pool_.addJob([self, id, analysis, cancel, epoch] {
                 auto view = buildTrackView(*analysis, [cancel] { return cancel->load(); });
                 if (cancel->load())
                     return;
-                juce::MessageManager::callAsync([self, id, analysis, view] {
-                    if (auto* ws = self.get())
+                juce::MessageManager::callAsync([self, id, analysis, view, epoch] {
+                    if (auto* ws = self.get(); ws != nullptr && ws->epoch_ == epoch)
                     {
                         ws->pendingJobs_.fetch_sub(1);
                         if (auto* t = ws->find(id); t != nullptr && t->viewFor == analysis.get())
@@ -506,10 +508,13 @@ void Workspace::startDerivedJobs()
         // Output envelope: the processed audio, rebuilt after edits once their renders are done.
         if (m.snap.outputPending)
             m.outputStale = true;
-        if (m.view && !m.outputBuilding && !m.snap.outputPending && (m.outputFor != m.snap.editRevision || m.outputStale))
+        // a failed read is retried only once the backend reports a change (never in a tight loop)
+        const bool retryFailedOutput = m.outputFailed && backend_->generation() != m.outputFailedGen;
+        if (m.view && !m.outputBuilding && !m.snap.outputPending && (m.outputFor != m.snap.editRevision || m.outputStale || retryFailedOutput))
         {
             m.outputFor = m.snap.editRevision;
             m.outputStale = false;
+            m.outputFailed = false;
             if (m.snap.editRevision == 0 && m.snap.noteEdits.empty())
             {
                 m.output = m.view->original; // unedited: output == original
@@ -522,14 +527,15 @@ void Workspace::startDerivedJobs()
             const int64_t frames = m.snap.length;
             const uint64_t rev = m.snap.editRevision;
             const void* token = m.viewFor;
-            pool_.addJob([self, id, cancel, be, frames, rev, token] {
+            const uint64_t epoch = epoch_;
+            pool_.addJob([self, id, cancel, be, frames, rev, token, epoch] {
                 auto out = PeakPyramid::build(
                     frames, [&](int64_t s, int n, float* dst) { return be->readOutput(id, s, n, dst); },
                     [cancel] { return cancel->load(); });
                 if (cancel->load())
                     return;
-                juce::MessageManager::callAsync([self, id, out, rev, token] {
-                    if (auto* ws = self.get())
+                juce::MessageManager::callAsync([self, id, out, rev, token, epoch] {
+                    if (auto* ws = self.get(); ws != nullptr && ws->epoch_ == epoch)
                     {
                         ws->pendingJobs_.fetch_sub(1);
                         if (auto* t = ws->find(id))
@@ -542,7 +548,10 @@ void Workspace::startDerivedJobs()
                                     t->outputStale = true; // edited again while building
                             }
                             else if (!out)
-                                t->outputStale = true;
+                            {
+                                t->outputFailed = true; // retried when the backend generation moves on
+                                t->outputFailedGen = ws->backend_->generation();
+                            }
                             for (auto& l : ws->lanes_)
                                 l->repaint();
                         }

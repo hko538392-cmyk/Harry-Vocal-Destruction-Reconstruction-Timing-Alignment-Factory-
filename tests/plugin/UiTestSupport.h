@@ -177,6 +177,9 @@ public:
     }
     bool readOutput(const TrackId& id, int64_t start, int n, float* dst) const override
     {
+        outputReads.fetch_add(1);
+        if (failOutput.load())
+            return false;
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& t : tracks_)
             if (t.id == id && t.analysis && t.analysis->audio)
@@ -193,6 +196,8 @@ public:
     void setAuditionOriginal(bool on) override { original.store(on); }
 
     bool audition = true;
+    std::atomic<bool> failOutput{false};        ///< readOutput() fails (the core could not read the processed audio)
+    mutable std::atomic<int> outputReads{0};    ///< readOutput() calls so far
     std::atomic<bool> original{false};
     std::atomic<int> edits{0}, undos{0}, redos{0};
     NoteEdit lastEdit;

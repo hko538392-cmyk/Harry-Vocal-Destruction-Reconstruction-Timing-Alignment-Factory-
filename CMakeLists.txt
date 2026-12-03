@@ -42,6 +42,13 @@ elseif(HVDA_SANITIZE STREQUAL "tsan")
   add_link_options(-fsanitize=thread)
 endif()
 
+# JUCE is a git submodule: a configure without it (not checked out) still works, minus the UI and the plugins.
+if((HVDA_BUILD_UI OR HVDA_BUILD_PLUGIN) AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+  message(STATUS "JUCE/CMakeLists.txt not found (git submodule update --init JUCE): building without the editor UI and plugins")
+  set(HVDA_BUILD_UI OFF)
+  set(HVDA_BUILD_PLUGIN OFF)
+endif()
+
 include(cmake/Dependencies.cmake)
 
 enable_testing()
