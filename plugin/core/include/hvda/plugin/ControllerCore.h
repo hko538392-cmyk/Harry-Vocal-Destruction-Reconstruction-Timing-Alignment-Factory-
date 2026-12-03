@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -288,13 +289,16 @@ public:
     /// True while a render of the modification is queued or running (its output is about to change).
     bool renderPending(const std::string& modId) const;
     void setTrackMute(const std::string& modId, bool on);
-    /// Solo is scoped: `scope` lists the modifications of the editor that sets it. While any of them is
-    /// soloed, the others IN THAT SCOPE are silenced; modifications outside it (other editors) are not.
-    void setTrackSolo(const std::string& modId, bool on, const std::vector<std::string>& scope);
-    /// Recomputes the solo silencing of `scope` (after its membership changed).
-    void refreshSoloScope(const std::vector<std::string>& scope);
-    /// Clears mute, solo and silencing of `ids` (the editor that set them closed).
-    void clearTrackMix(const std::vector<std::string>& ids);
+    /// Solo is scoped per editor. Each open editor registers the modifications it shows (a mix session);
+    /// while any modification of a scope is soloed, the others IN THAT SCOPE are silenced, never ones
+    /// outside every scope that holds a solo.
+    uint64_t openMixSession();
+    /// The editor's scope changed: silencing is recomputed from all open scopes.
+    void setMixScope(uint64_t session, const std::vector<std::string>& scope);
+    /// The editor closed: its scope goes away and the mute / solo of `touched` (what it set) are cleared;
+    /// whatever another editor's solo still silences stays silenced.
+    void closeMixSession(uint64_t session, const std::vector<std::string>& touched);
+    void setTrackSolo(const std::string& modId, bool on);
     bool trackMuted(const std::string& modId) const;
     bool trackSoloed(const std::string& modId) const;
 
@@ -330,7 +334,9 @@ private:
     void refreshGroupLocked(const std::string& modId, int64_t a, int64_t b, bool whole);
     std::shared_ptr<const PitchMap> pitchMapLocked(const std::string& modId, const AnalysedSource& an) const;
     void updateSessionKeyLocked();
-    void refreshScopeLocked(const std::vector<std::string>& scope);
+    void recomputeSilencedLocked();
+    std::map<uint64_t, std::vector<std::string>> mixScopes_; ///< guarded by mu_
+    uint64_t nextMixSession_ = 0;
     void notifySource(const std::string& id) const;
     void notifyMod(const std::string& id) const;
     void reclaimAll();
