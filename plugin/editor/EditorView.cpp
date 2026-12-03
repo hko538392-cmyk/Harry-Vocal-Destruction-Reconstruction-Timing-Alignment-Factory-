@@ -8,7 +8,9 @@
 #include "ui/Workspace.h"
 
 #include <hvda/model/Edit.h>
+#include <hvda/plugin/MixSession.h>
 
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <set>
@@ -21,7 +23,7 @@ namespace hvda::plugin
 class AraEditorBackend : public ui::WorkspaceBackend
 {
 public:
-    AraEditorBackend(HvdaEditorComponent& owner, HvdaDocumentController& dc) : owner_(owner), core_(&dc.core()) {}
+    AraEditorBackend(HvdaEditorComponent& owner, HvdaDocumentController& dc) : owner_(owner), core_(&dc.core()), mix_(dc.core()) {}
 
     ~AraEditorBackend() override
     {
@@ -78,6 +80,10 @@ public:
             t.soloed = core_->trackSoloed(id);
             out.push_back(std::move(t));
         }
+        std::vector<std::string> ids;
+        for (const auto& t : out)
+            ids.push_back(t.id);
+        mix_.setScope(std::move(ids)); // solo is scoped to this editor's tracks
         return out;
     }
 
@@ -91,8 +97,8 @@ public:
     }
     bool undo(const ui::TrackId& id) override { return core_->undo(id); }
     bool redo(const ui::TrackId& id) override { return core_->redo(id); }
-    void setMuted(const ui::TrackId& id, bool on) override { core_->setTrackMute(id, on); }
-    void setSoloed(const ui::TrackId& id, bool on) override { core_->setTrackSolo(id, on); }
+    void setMuted(const ui::TrackId& id, bool on) override { mix_.setMuted(id, on); }
+    void setSoloed(const ui::TrackId& id, bool on) override { mix_.setSoloed(id, on); }
 
     bool readOutput(const ui::TrackId& id, int64_t start, int n, float* dst) const override
     {
@@ -174,6 +180,7 @@ private:
 
     HvdaEditorComponent& owner_;
     ControllerCore* core_;
+    MixSession mix_; ///< clears this editor's mute / solo when it closes
     std::atomic<uint64_t> structure_{1};
     std::size_t signature_ = 0;
     bool auditionSetByUs_ = false;

@@ -106,7 +106,7 @@ public:
                    std::chrono::milliseconds offlineTimeout = std::chrono::seconds(60)) noexcept;
 
 private:
-    void renderLocked(bool original, bool anySolo, int64_t blockStart, int n, float* const* out, int outChannels) noexcept;
+    void renderLocked(bool original, bool applyMix, int64_t blockStart, int n, float* const* out, int outChannels) noexcept;
 
     RegionRenderer renderer_;
     std::vector<BlockRegion> regions_;
