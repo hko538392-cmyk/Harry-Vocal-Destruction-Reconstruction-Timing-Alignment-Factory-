@@ -190,7 +190,8 @@ struct MixRig
 TEST_CASE("editor_queries: mute and solo gate the playback path per track", "[plugin][editor]")
 {
     MixRig r;
-    const std::vector<std::string> both{"ma", "mb"};
+    MixSession ed(r.core);
+    ed.setScope({"ma", "mb"});
     r.render();
     CHECK(r.matches(1.0f, 1.0f));
 
@@ -200,12 +201,12 @@ TEST_CASE("editor_queries: mute and solo gate the playback path per track", "[pl
     CHECK(r.matches(1.0f, 0.0f));
 
     r.core.setTrackMute("mb", false);
-    r.core.setTrackSolo("mb", true, both);
+    ed.setSoloed("mb", true);
     CHECK(r.core.trackSoloed("mb"));
     r.render();
     CHECK(r.matches(0.0f, 1.0f));
 
-    r.core.setTrackSolo("ma", true, both); // two soloed
+    ed.setSoloed("ma", true); // two soloed
     r.render();
     CHECK(r.matches(1.0f, 1.0f));
     r.core.setTrackMute("ma", true); // mute beats solo
@@ -213,8 +214,8 @@ TEST_CASE("editor_queries: mute and solo gate the playback path per track", "[pl
     CHECK(r.matches(0.0f, 1.0f));
 
     r.core.setTrackMute("ma", false);
-    r.core.setTrackSolo("ma", false, both);
-    r.core.setTrackSolo("mb", false, both);
+    ed.setSoloed("ma", false);
+    ed.setSoloed("mb", false);
     r.render();
     CHECK(r.matches(1.0f, 1.0f));
 }
@@ -257,15 +258,83 @@ TEST_CASE("editor_mix_closing_an_editor_clears_its_mute_and_solo", "[plugin][edi
             closing.setMuted("ma", true);
             closing.setSoloed("ma", true);
             r.render();
-            CHECK(r.matches(0.0f, 0.0f)); // ma muted (mute beats solo), mb silenced by the solo
+            CHECK(r.matches(0.0f, 0.0f)); // ma muted (mute beats solo), mb muted and silenced
         } // editor closes
         CHECK_FALSE(r.core.trackMuted("ma"));
         CHECK_FALSE(r.core.trackSoloed("ma"));
         r.render();
-        CHECK(r.matches(1.0f, 0.0f)); // mb is still muted by the editor that is open
+        CHECK(r.matches(1.0f, 0.0f)); // ma audible again; mb is still muted by the editor that is open
+        keep.setMuted("mb", false);
+        r.render();
+        CHECK(r.matches(1.0f, 1.0f)); // and mb is not left silenced by the closed editor's solo
     }
     r.render();
     CHECK(r.matches(1.0f, 1.0f));
+}
+
+TEST_CASE("editor_mix_closing_the_soloing_editor_releases_the_tracks_it_silenced", "[plugin][editor]")
+{
+    MixRig r;
+    {
+        MixSession a(r.core);
+        a.setScope({"ma", "mb"});
+        a.setSoloed("ma", true); // silences mb; mb is not touched by this editor's own mute / solo
+        r.render();
+        CHECK(r.matches(1.0f, 0.0f));
+    }
+    r.render();
+    CHECK(r.matches(1.0f, 1.0f));
+}
+
+TEST_CASE("editor_mix_a_track_removed_from_scope_is_released", "[plugin][editor]")
+{
+    MixRig r;
+    MixSession a(r.core);
+    a.setScope({"ma", "mb"});
+    a.setSoloed("ma", true);
+    r.render();
+    CHECK(r.matches(1.0f, 0.0f));
+    a.setScope({"ma"}); // mb is no longer shown by this editor
+    r.render();
+    CHECK(r.matches(1.0f, 1.0f));
+}
+
+TEST_CASE("editor_mix_overlapping_scopes_keep_what_another_solo_still_silences", "[plugin][editor]")
+{
+    MixRig r;
+    // a third take so that the two editors can overlap on mb
+    auto c = phrase(48000.0, 150.0, 240.0);
+    r.core.sourceCreated(descFor("sc", *c));
+    auto mc = r.core.modificationCreated("mc", "sc", std::nullopt);
+    r.core.sampleAccessChanged("sc", true, std::make_shared<FakeReader>(c));
+    REQUIRE(r.core.waitForAnalysisIdle(kWait));
+    BlockRegion rc;
+    rc.mod = mc;
+    rc.timing = RegionTiming{r.sr, 0, static_cast<int64_t>(c->frames()), 0.0};
+    rc.sourceRate = r.sr;
+    r.regions.regions.push_back(rc);
+    const auto audible = [&](size_t i) { return r.regions.regions[i].mod->audible(); };
+    {
+        MixSession a(r.core);
+        a.setScope({"ma", "mb"});
+        {
+            MixSession b(r.core);
+            b.setScope({"mb", "mc"});
+            a.setSoloed("ma", true); // silences mb (in A's scope)
+            b.setSoloed("mc", true); // silences mb too (in B's scope)
+            CHECK(audible(0));
+            CHECK_FALSE(audible(1));
+            CHECK(audible(2));
+        } // B closes: its solo goes, but A's solo still silences mb
+        CHECK_FALSE(r.core.trackSoloed("mc"));
+        CHECK(r.core.trackSoloed("ma"));
+        CHECK(audible(0));
+        CHECK_FALSE(audible(1));
+        CHECK(audible(2));
+    }
+    CHECK(audible(0));
+    CHECK(audible(1));
+    CHECK(audible(2));
 }
 
 TEST_CASE("playback_offline_bounce_ignores_audition_and_mute_solo", "[plugin][editor]")

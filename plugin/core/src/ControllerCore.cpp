@@ -1140,15 +1140,58 @@ bool ControllerCore::renderPending(const std::string& modId) const
     return g && g->cache && g->cache->isPending(0, g->cache->length());
 }
 
-void ControllerCore::refreshScopeLocked(const std::vector<std::string>& scope)
+// silenced(m) = some open editor's scope contains m and a soloed modification, and m itself is not soloed.
+// Recomputed from the registered scopes on every change, so closing an editor or shrinking its scope
+// releases exactly what no other editor's solo still silences.
+void ControllerCore::recomputeSilencedLocked()
 {
-    bool any = false;
-    for (const auto& id : scope)
-        if (auto m = mods_.find(id); m != mods_.end())
-            any = any || m->second->soloed();
-    for (const auto& id : scope)
-        if (auto m = mods_.find(id); m != mods_.end())
-            m->second->silenced_.store(any && !m->second->soloed());
+    std::set<std::string> silenced;
+    for (const auto& [session, scope] : mixScopes_)
+    {
+        bool any = false;
+        for (const auto& id : scope)
+            if (auto m = mods_.find(id); m != mods_.end())
+                any = any || m->second->soloed();
+        if (any)
+            silenced.insert(scope.begin(), scope.end());
+    }
+    for (auto& [id, h] : mods_)
+        h->silenced_.store(silenced.count(id) != 0 && !h->soloed());
+}
+
+uint64_t ControllerCore::openMixSession()
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t id = ++nextMixSession_;
+    mixScopes_[id];
+    return id;
+}
+
+void ControllerCore::setMixScope(uint64_t session, const std::vector<std::string>& scope)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = mixScopes_.find(session); it != mixScopes_.end())
+    {
+        it->second = scope;
+        recomputeSilencedLocked();
+    }
+}
+
+void ControllerCore::closeMixSession(uint64_t session, const std::vector<std::string>& touched)
+{
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        mixScopes_.erase(session);
+        for (const auto& id : touched)
+            if (auto m = mods_.find(id); m != mods_.end())
+            {
+                m->second->muted_.store(false);
+                m->second->solo_.store(false);
+            }
+        recomputeSilencedLocked();
+    }
+    for (const auto& id : touched)
+        notifyMod(id);
 }
 
 void ControllerCore::setTrackMute(const std::string& modId, bool on)
@@ -1163,7 +1206,7 @@ void ControllerCore::setTrackMute(const std::string& modId, bool on)
     notifyMod(modId);
 }
 
-void ControllerCore::setTrackSolo(const std::string& modId, bool on, const std::vector<std::string>& scope)
+void ControllerCore::setTrackSolo(const std::string& modId, bool on)
 {
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1171,31 +1214,9 @@ void ControllerCore::setTrackSolo(const std::string& modId, bool on, const std::
         if (m == mods_.end())
             return;
         m->second->solo_.store(on);
-        refreshScopeLocked(scope);
+        recomputeSilencedLocked();
     }
     notifyMod(modId);
-}
-
-void ControllerCore::refreshSoloScope(const std::vector<std::string>& scope)
-{
-    std::lock_guard<std::mutex> lk(mu_);
-    refreshScopeLocked(scope);
-}
-
-void ControllerCore::clearTrackMix(const std::vector<std::string>& ids)
-{
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const auto& id : ids)
-            if (auto m = mods_.find(id); m != mods_.end())
-            {
-                m->second->muted_.store(false);
-                m->second->solo_.store(false);
-                m->second->silenced_.store(false);
-            }
-    }
-    for (const auto& id : ids)
-        notifyMod(id);
 }
 
 bool ControllerCore::trackMuted(const std::string& modId) const

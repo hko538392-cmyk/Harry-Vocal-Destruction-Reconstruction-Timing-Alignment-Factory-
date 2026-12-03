@@ -14,19 +14,19 @@ namespace hvda::plugin
 class MixSession
 {
 public:
-    explicit MixSession(ControllerCore& core) : core_(core) {}
-    ~MixSession() { core_.clearTrackMix(std::vector<std::string>(touched_.begin(), touched_.end())); }
+    explicit MixSession(ControllerCore& core) : core_(core), id_(core.openMixSession()) {}
+    ~MixSession() { core_.closeMixSession(id_, std::vector<std::string>(touched_.begin(), touched_.end())); }
     MixSession(const MixSession&) = delete;
     MixSession& operator=(const MixSession&) = delete;
 
-    /// The modifications this editor currently shows (re-applies solo silencing when it changed).
+    /// The modifications this editor currently shows. Silencing is recomputed, so a track that left the scope
+    /// is released unless another editor's solo still silences it.
     void setScope(std::vector<std::string> ids)
     {
         if (ids == scope_)
             return;
         scope_ = std::move(ids);
-        if (!touched_.empty())
-            core_.refreshSoloScope(scope_);
+        core_.setMixScope(id_, scope_);
     }
     void setMuted(const std::string& id, bool on)
     {
@@ -36,11 +36,12 @@ public:
     void setSoloed(const std::string& id, bool on)
     {
         touched_.insert(id);
-        core_.setTrackSolo(id, on, scope_);
+        core_.setTrackSolo(id, on);
     }
 
 private:
     ControllerCore& core_;
+    uint64_t id_;
     std::vector<std::string> scope_;
     std::set<std::string> touched_;
 };
