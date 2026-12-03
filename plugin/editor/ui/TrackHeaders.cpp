@@ -14,8 +14,8 @@ public:
         addAndMakeVisible(solo_);
         addAndMakeVisible(mute_);
         addAndMakeVisible(expand_);
-        solo_.setTooltip("Solo: hear only soloed tracks of this instance");
-        mute_.setTooltip("Mute this track");
+        solo_.setTooltip("Solo: hear only the soloed tracks of this editor (cleared when the editor closes)");
+        mute_.setTooltip("Mute this track (cleared when the editor closes)");
         expand_.setTooltip("Show Original and Output lanes");
         solo_.onClick = [this] {
             if (auto* t = model(); t != nullptr && ws_.backend() != nullptr)

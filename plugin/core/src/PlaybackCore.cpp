@@ -160,10 +160,10 @@ void PlaybackBlockProcessor::prepare(int maxBlock, int outChannels, size_t maxRe
     regions_.reserve(maxRegions);
 }
 
-void PlaybackBlockProcessor::renderLocked(bool original, bool anySolo, int64_t blockStart, int n, float* const* out, int outChannels) noexcept
+void PlaybackBlockProcessor::renderLocked(bool original, bool applyMix, int64_t blockStart, int n, float* const* out, int outChannels) noexcept
 {
     for (const BlockRegion& r : regions_)
-        if (r.mod && r.mod->audible(anySolo))
+        if (r.mod && (!applyMix || r.mod->audible()))
             renderer_.render(*r.mod, r.timing, blockStart, n, out, outChannels, true, original);
 }
 
@@ -183,7 +183,7 @@ PlaybackBlockProcessor::Result PlaybackBlockProcessor::process(ControllerCore& c
             return Result::Locked;
         regions_.clear();
         regions.collect(regions_);
-        renderLocked(core.auditionOriginal(), core.anySolo(), blockStart, n, out, outChannels);
+        renderLocked(core.auditionOriginal(), true, blockStart, n, out, outChannels);
         regions_.clear(); // drop the handle references inside the lock
         lock.exitRead();
         return Result::Rendered;
@@ -215,7 +215,9 @@ PlaybackBlockProcessor::Result PlaybackBlockProcessor::process(ControllerCore& c
             }
         if (ready || failed)
         {
-            renderLocked(core.auditionOriginal(), core.anySolo(), blockStart, n, out, outChannels);
+            // offline: A/B and mute/solo are monitoring aids for the realtime path only; a bounce is always
+            // the processed audio of every region
+            renderLocked(false, false, blockStart, n, out, outChannels);
             regions_.clear();
             lock.exitRead();
             break;

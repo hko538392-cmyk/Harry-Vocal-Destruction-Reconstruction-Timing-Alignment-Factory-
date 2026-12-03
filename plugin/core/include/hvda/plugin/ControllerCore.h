@@ -145,17 +145,18 @@ public:
     /// Audio thread: pins the current render state (null until the source's samples are loaded).
     RtSlot<ModRender>::Guard acquire() const noexcept { return render_.acquire(); }
 
-    /// Per-modification mute / solo (editor track headers). Audible when not muted and, if any
-    /// modification of the document is soloed, itself soloed. Any thread; the audio thread only loads.
+    /// Per-modification mute / solo (editor track headers), realtime playback only. Audible when not muted
+    /// and not silenced by a solo within the setting editor's scope (see ControllerCore::setTrackSolo).
+    /// Any thread; the audio thread only loads.
     bool muted() const noexcept { return muted_.load(std::memory_order_relaxed); }
     bool soloed() const noexcept { return solo_.load(std::memory_order_relaxed); }
-    bool audible(bool anySolo) const noexcept { return !muted() && (!anySolo || soloed()); }
+    bool audible() const noexcept { return !muted() && !silenced_.load(std::memory_order_relaxed); }
 
 private:
     friend class ControllerCore;
     std::string id_, sourceId_; ///< guarded by the core's mutex for writes (message thread only)
     RtSlot<ModRender> render_;
-    std::atomic<bool> muted_{false}, solo_{false};
+    std::atomic<bool> muted_{false}, solo_{false}, silenced_{false};
 };
 
 class ControllerCore
@@ -287,8 +288,13 @@ public:
     /// True while a render of the modification is queued or running (its output is about to change).
     bool renderPending(const std::string& modId) const;
     void setTrackMute(const std::string& modId, bool on);
-    void setTrackSolo(const std::string& modId, bool on);
-    bool anySolo() const noexcept { return anySolo_.load(std::memory_order_relaxed); }
+    /// Solo is scoped: `scope` lists the modifications of the editor that sets it. While any of them is
+    /// soloed, the others IN THAT SCOPE are silenced; modifications outside it (other editors) are not.
+    void setTrackSolo(const std::string& modId, bool on, const std::vector<std::string>& scope);
+    /// Recomputes the solo silencing of `scope` (after its membership changed).
+    void refreshSoloScope(const std::vector<std::string>& scope);
+    /// Clears mute, solo and silencing of `ids` (the editor that set them closed).
+    void clearTrackMix(const std::vector<std::string>& ids);
     bool trackMuted(const std::string& modId) const;
     bool trackSoloed(const std::string& modId) const;
 
@@ -324,7 +330,7 @@ private:
     void refreshGroupLocked(const std::string& modId, int64_t a, int64_t b, bool whole);
     std::shared_ptr<const PitchMap> pitchMapLocked(const std::string& modId, const AnalysedSource& an) const;
     void updateSessionKeyLocked();
-    void refreshAnySoloLocked();
+    void refreshScopeLocked(const std::vector<std::string>& scope);
     void notifySource(const std::string& id) const;
     void notifyMod(const std::string& id) const;
     void reclaimAll();
@@ -352,7 +358,6 @@ private:
     bool corruptNextStore_ = false;
     bool mirrorDirty_ = false;
     std::atomic<bool> auditionOriginal_{false};
-    std::atomic<bool> anySolo_{false};
     mutable std::atomic<uint64_t> uiGeneration_{1};
 
     std::deque<std::string> queue_;

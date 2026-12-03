@@ -679,7 +679,6 @@ void ControllerCore::modificationDestroyed(const std::string& modId)
             mods_.erase(it);
         }
         mirrorDirty_ = true;
-        refreshAnySoloLocked();
     }
     if (h)
     {
@@ -1141,12 +1140,15 @@ bool ControllerCore::renderPending(const std::string& modId) const
     return g && g->cache && g->cache->isPending(0, g->cache->length());
 }
 
-void ControllerCore::refreshAnySoloLocked()
+void ControllerCore::refreshScopeLocked(const std::vector<std::string>& scope)
 {
     bool any = false;
-    for (const auto& m : mods_)
-        any = any || m.second->soloed();
-    anySolo_.store(any);
+    for (const auto& id : scope)
+        if (auto m = mods_.find(id); m != mods_.end())
+            any = any || m->second->soloed();
+    for (const auto& id : scope)
+        if (auto m = mods_.find(id); m != mods_.end())
+            m->second->silenced_.store(any && !m->second->soloed());
 }
 
 void ControllerCore::setTrackMute(const std::string& modId, bool on)
@@ -1161,7 +1163,7 @@ void ControllerCore::setTrackMute(const std::string& modId, bool on)
     notifyMod(modId);
 }
 
-void ControllerCore::setTrackSolo(const std::string& modId, bool on)
+void ControllerCore::setTrackSolo(const std::string& modId, bool on, const std::vector<std::string>& scope)
 {
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1169,9 +1171,31 @@ void ControllerCore::setTrackSolo(const std::string& modId, bool on)
         if (m == mods_.end())
             return;
         m->second->solo_.store(on);
-        refreshAnySoloLocked();
+        refreshScopeLocked(scope);
     }
     notifyMod(modId);
+}
+
+void ControllerCore::refreshSoloScope(const std::vector<std::string>& scope)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    refreshScopeLocked(scope);
+}
+
+void ControllerCore::clearTrackMix(const std::vector<std::string>& ids)
+{
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& id : ids)
+            if (auto m = mods_.find(id); m != mods_.end())
+            {
+                m->second->muted_.store(false);
+                m->second->solo_.store(false);
+                m->second->silenced_.store(false);
+            }
+    }
+    for (const auto& id : ids)
+        notifyMod(id);
 }
 
 bool ControllerCore::trackMuted(const std::string& modId) const
