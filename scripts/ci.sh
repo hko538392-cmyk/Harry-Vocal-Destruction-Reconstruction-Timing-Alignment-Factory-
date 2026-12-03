@@ -12,9 +12,16 @@ if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
 run_config() { # name build-type sanitize archs
   local name="$1" type="$2" san="$3" archs="$4" dir="$ROOT/build-ci-$1"
   echo "=== CI config: $name ($type, sanitize=$san, archs=$archs) ==="
+  local extra=()
+  # Offline builds: HVDA_CATCH2_SOURCE_DIR points FetchContent at an existing Catch2 checkout.
+  if [[ -n "${HVDA_CATCH2_SOURCE_DIR:-}" ]]; then
+    extra=(-DFETCHCONTENT_SOURCE_DIR_CATCH2="$HVDA_CATCH2_SOURCE_DIR" -DFETCHCONTENT_FULLY_DISCONNECTED=ON)
+  fi
+  # The plug-in bundles are not built here (scripts/build.sh + validate.sh); the framework-free plug-in
+  # core and its tests (tests/plugin) are, in all three configs.
   cmake -S "$ROOT" -B "$dir" ${GEN[@]+"${GEN[@]}"} \
     -DCMAKE_BUILD_TYPE="$type" -DHVDA_SANITIZE="$san" \
-    -DCMAKE_OSX_ARCHITECTURES="$archs" -DHVDA_BUILD_PLUGIN=OFF
+    -DCMAKE_OSX_ARCHITECTURES="$archs" -DHVDA_BUILD_PLUGIN=OFF ${extra[@]+"${extra[@]}"}
   cmake --build "$dir" --parallel
   ctest --test-dir "$dir" --output-on-failure
 }
