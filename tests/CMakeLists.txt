@@ -20,13 +20,32 @@ endif()
 # executable: hvda_tests replaces global operator new for its allocation-counting render tests.
 add_executable(hvda_plugin_tests plugin/doc_controller_test.cpp plugin/playback_renderer_test.cpp
                plugin/shell_lifecycle_test.cpp plugin/restore_recovery_test.cpp
-               plugin/offline_bounce_test.cpp)
+               plugin/offline_bounce_test.cpp plugin/editor_queries_test.cpp)
 target_link_libraries(hvda_plugin_tests PRIVATE hvda_plugin_core hvda_test_support Catch2::Catch2WithMain)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_plugin_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Editor workspace tests (headless JUCE components with a fake backend) and the local perf harness
+# (not a ctest: frame times are only meaningful on the developer's machine, Release build).
+if(TARGET hvda_ui_juce)
+  add_executable(hvda_ui_tests plugin/workspace_test.cpp)
+  target_link_libraries(hvda_ui_tests PRIVATE hvda_ui_juce hvda_test_support Catch2::Catch2WithMain)
+  add_executable(hvda_ui_perf plugin/workspace_perf.cpp)
+  target_link_libraries(hvda_ui_perf PRIVATE hvda_ui_juce hvda_test_support)
+  # the tests / harness pump the message loop themselves
+  target_compile_definitions(hvda_ui_tests PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+  target_compile_definitions(hvda_ui_perf PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(hvda_ui_tests PRIVATE -Wall -Wextra)
+    target_compile_options(hvda_ui_perf PRIVATE -Wall -Wextra)
+  endif()
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 include(Catch)
 catch_discover_tests(hvda_tests)
 catch_discover_tests(hvda_plugin_tests)
+if(TARGET hvda_ui_tests)
+  catch_discover_tests(hvda_ui_tests)
+endif()

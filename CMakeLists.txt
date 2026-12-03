@@ -22,6 +22,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(HVDA_BUILD_PLUGIN "Build the JUCE/ARA plugins (Task 14+)" ON)
+option(HVDA_BUILD_UI "Build the JUCE editor-UI library and its headless tests (JUCE is built when this or HVDA_BUILD_PLUGIN is ON)" ON)
 option(HVDA_BUILD_SPIKE "Build the tools/spike executables" OFF)
 set(HVDA_SANITIZE "none" CACHE STRING "Sanitizer config: none, asan (ASan+UBSan) or tsan")
 set_property(CACHE HVDA_SANITIZE PROPERTY STRINGS none asan tsan)
@@ -51,10 +52,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/spike/CMakeLists.txt")
 endif()
 # Framework-free plugin core (no JUCE): always built, so tests/plugin runs in every config incl. sanitizers.
 add_subdirectory(plugin/core)
+# JUCE once, before tests/ (the UI tests link hvda_ui). Sanitizer configs build the UI library too.
+if((HVDA_BUILD_PLUGIN OR HVDA_BUILD_UI) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin/editor/ui/CMakeLists.txt")
+  add_subdirectory(JUCE)
+  add_subdirectory(plugin/editor/ui)
+endif()
 add_subdirectory(tests)
 
 if(HVDA_BUILD_PLUGIN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin/CMakeLists.txt")
-  add_subdirectory(JUCE)
   add_subdirectory(plugin)
 endif()
 

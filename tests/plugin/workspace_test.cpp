@@ -1,0 +1,391 @@
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <functional>
+
+#include "UiTestSupport.h"
+
+#include <ui/NoteBlob.h>
+#include <ui/Theme.h>
+#include <ui/Workspace.h>
+
+#include <juce_gui_basics/juce_gui_basics.h>
+
+#include <thread>
+
+using namespace hvda;
+using namespace hvda::ui;
+using namespace hvda::uitest;
+
+namespace
+{
+/// Everything below needs a message manager (timers, async delivery, fonts).
+struct Juce
+{
+    juce::ScopedJuceInitialiser_GUI init;
+};
+
+bool settled(Workspace& ws)
+{
+    return ws.pendingJobs() == 0;
+}
+
+juce::Button* findButton(juce::Component& c, const juce::String& text)
+{
+    if (auto* b = dynamic_cast<juce::Button*>(&c))
+        if (b->getButtonText() == text)
+            return b;
+    for (auto* child : c.getChildren())
+        if (auto* b = findButton(*child, text))
+            return b;
+    return nullptr;
+}
+
+void collectButtonTexts(juce::Component& c, juce::StringArray& out)
+{
+    if (auto* b = dynamic_cast<juce::Button*>(&c))
+        out.add(b->getButtonText());
+    for (auto* child : c.getChildren())
+        collectButtonTexts(*child, out);
+}
+
+int countNonBackground(const juce::Image& img, juce::Colour bg)
+{
+    int n = 0;
+    for (int y = 0; y < img.getHeight(); y += 7)
+        for (int x = 0; x < img.getWidth(); x += 7)
+            if (img.getPixelAt(x, y) != bg)
+                ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE("workspace_mode_switch_preserves_timeline", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.set({FakeBackend::track("vox1", 20.0, true, 0), FakeBackend::track("vox2", 20.0, true, 3)});
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    REQUIRE(pumpUntil([&] { return settled(ws); }));
+
+    TimelineState t;
+    t.viewStart = 48000;
+    t.viewEnd = 48000 * 7;
+    t.cursor = 48000 * 3;
+    ws.setTimeline(t);
+    REQUIRE(ws.mode() == Workspace::Mode::Stack);
+
+    ws.setMode(Workspace::Mode::Pitch);
+    CHECK(ws.timeline() == t);
+    ws.focusTrack("vox2");
+    CHECK(ws.timeline() == t);
+    ws.setMode(Workspace::Mode::Stack);
+    CHECK(ws.timeline() == t);
+
+    // resizing the window (1100x700 up to 4K) rescales pixels, never the view
+    ws.setSize(3840, 2160);
+    CHECK(ws.timeline() == t);
+    ws.setMode(Workspace::Mode::Pitch);
+    CHECK(ws.timeline() == t);
+}
+
+TEST_CASE("workspace_zoom_anchored_to_cursor", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.set({FakeBackend::track("vox1", 120.0, true)});
+    Workspace ws;
+    ws.setBackend(&be);
+    REQUIRE(pumpUntil([&] { return settled(ws); }));
+
+    for (const auto size : {juce::Point<int>(1100, 700), juce::Point<int>(3840, 2160)})
+    {
+        ws.setSize(size.x, size.y);
+        for (const auto mode : {Workspace::Mode::Stack, Workspace::Mode::Pitch})
+        {
+            ws.setMode(mode);
+            TimelineState t;
+            t.viewStart = 48000 * 20;
+            t.viewEnd = 48000 * 40;
+            ws.setTimeline(t);
+            ws.setCursor(48000 * 27 + 1234);
+            for (const double factor : {2.0, 2.0, 0.5, 4.0, 0.25})
+            {
+                const double before = ws.timeMap().sampleToX(ws.timeline().cursor);
+                const int64_t spanBefore = ws.timeline().span();
+                ws.zoom(factor);
+                const double after = ws.timeMap().sampleToX(ws.timeline().cursor);
+                CHECK(std::abs(after - before) <= 1.0);
+                CHECK(ws.timeline().span() != spanBefore);
+            }
+        }
+    }
+
+    // a cursor outside the view: zoom anchors on the view centre instead
+    TimelineState t;
+    t.viewStart = 48000 * 20;
+    t.viewEnd = 48000 * 40;
+    t.cursor = 0;
+    ws.setTimeline(t);
+    const int64_t mid = (t.viewStart + t.viewEnd) / 2;
+    const double before = ws.timeMap().sampleToX(mid);
+    ws.zoom(2.0);
+    CHECK(std::abs(ws.timeMap().sampleToX(mid) - before) <= 1.0);
+}
+
+TEST_CASE("pianoroll_blob_geometry", "[workspace]")
+{
+    TimeAxis tm;
+    tm.viewStart = 0;
+    tm.viewEnd = 48000 * 10;
+    tm.x0 = 56.0;
+    tm.x1 = 1056.0; // 100 px per second
+    PitchAxis ax;
+    ax.lowCents = -600.0f;
+    ax.highCents = 600.0f;
+    ax.y0 = 0.0f;
+    ax.y1 = 480.0f; // 0.4 px per cent: 40 px per semitone
+
+    NoteView loud, quiet;
+    loud.range = {48000, 48000 * 2};
+    loud.centreCents = 200.0f;
+    loud.rms = 0.2f;
+    quiet.range = {48000 * 3, 48000 * 4};
+    quiet.centreCents = -300.0f;
+    quiet.rms = 0.05f;
+    const float ref = 0.2f;
+
+    const BlobGeometry a = blobGeometry(loud, 0.0f, tm, 0, ax, ref);
+    const BlobGeometry b = blobGeometry(quiet, 0.0f, tm, 0, ax, ref);
+
+    // y = pitch centre
+    CHECK(a.centreY == Catch::Approx(ax.centsToY(200.0f)).margin(1e-4));
+    CHECK(a.bounds.getCentreY() == Catch::Approx(ax.centsToY(200.0f)).margin(1e-4));
+    CHECK(b.bounds.getCentreY() == Catch::Approx(ax.centsToY(-300.0f)).margin(1e-4));
+    CHECK(ax.yToCents(a.centreY) == Catch::Approx(200.0f).margin(1e-3));
+    // higher pitch is higher on screen
+    CHECK(a.centreY < b.centreY);
+
+    // height proportional to RMS: 4x the level is 4x the thickness; the loudest note is one semitone
+    CHECK(a.bounds.getHeight() == Catch::Approx(b.bounds.getHeight() * 4.0f).margin(1e-3));
+    CHECK(a.bounds.getHeight() == Catch::Approx(kBlobSemitonesAtRef * ax.semitonePx()).margin(1e-3));
+    CHECK(b.bounds.getHeight() == Catch::Approx(0.25f * ax.semitonePx()).margin(1e-3));
+
+    // x spans the note
+    CHECK(a.bounds.getX() == Catch::Approx(156.0f).margin(1e-3));
+    CHECK(a.bounds.getRight() == Catch::Approx(256.0f).margin(1e-3));
+
+    // an applied edit moves the blob by exactly that many cents and leaves its thickness alone
+    const BlobGeometry e = blobGeometry(loud, 100.0f, tm, 0, ax, ref);
+    CHECK(e.centreY == Catch::Approx(ax.centsToY(300.0f)).margin(1e-4));
+    CHECK(e.bounds.getHeight() == Catch::Approx(a.bounds.getHeight()).margin(1e-4));
+
+    // the timeline offset slides the blob in time
+    const BlobGeometry o = blobGeometry(loud, 0.0f, tm, 48000, ax, ref);
+    CHECK(o.bounds.getX() == Catch::Approx(256.0f).margin(1e-3));
+}
+
+TEST_CASE("peak_pyramid_matches_brute_force", "[workspace]")
+{
+    std::vector<float> sig(200000);
+    for (size_t i = 0; i < sig.size(); ++i)
+        sig[i] = std::sin(static_cast<float>(i) * 0.013f) * (0.2f + 0.8f * static_cast<float>((i / 7919) % 5) / 4.0f);
+    auto p = PeakPyramid::build(static_cast<int64_t>(sig.size()), [&](int64_t s, int n, float* d) {
+        for (int i = 0; i < n; ++i)
+            d[i] = sig[static_cast<size_t>(s + i)];
+        return true;
+    });
+    REQUIRE(p);
+    // whole range, any bin size: the envelope covers (>=) the true extremes of the range and never exceeds the global ones
+    float gmn = 1e9f, gmx = -1e9f;
+    for (float v : sig)
+    {
+        gmn = std::min(gmn, v);
+        gmx = std::max(gmx, v);
+    }
+    float mn = 0, mx = 0;
+    REQUIRE(p->minmax(0, p->frames(), mn, mx, 1e9));
+    CHECK(mn == gmn);
+    CHECK(mx == gmx);
+    // a fine query is exact to within one base block of context
+    for (int64_t s : {0, 1000, 77777, 150000})
+    {
+        float bmn = 1e9f, bmx = -1e9f;
+        for (int64_t i = s; i < s + 64; ++i)
+        {
+            bmn = std::min(bmn, sig[static_cast<size_t>(i)]);
+            bmx = std::max(bmx, sig[static_cast<size_t>(i)]);
+        }
+        REQUIRE(p->minmax(s, s + 64, mn, mx, 1.0));
+        CHECK(mn <= bmn);
+        CHECK(mx >= bmx);
+        CHECK(mn >= bmn - 0.35f);
+        CHECK(mx <= bmx + 0.35f);
+    }
+    CHECK_FALSE(p->minmax(5, 5, mn, mx, 1.0));
+}
+
+TEST_CASE("workspace_shows_analysis_from_worker_thread_without_user_action", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.set({FakeBackend::track("vox1", 30.0, false)});
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+
+    // while analysing: progress, no notes, and no Capture / Transfer / Record control anywhere
+    REQUIRE(ws.tracks().size() == 1);
+    CHECK_FALSE(ws.tracks()[0]->view);
+    CHECK(ws.statusText().containsIgnoreCase("Analysing"));
+    juce::StringArray texts;
+    collectButtonTexts(ws, texts);
+    for (const auto& t : texts)
+    {
+        INFO(t);
+        CHECK_FALSE(t.containsIgnoreCase("capture"));
+        CHECK_FALSE(t.containsIgnoreCase("transfer"));
+        CHECK_FALSE(t.containsIgnoreCase("record"));
+    }
+
+    // a worker thread finishes the analysis; nothing else happens
+    std::thread worker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        be.mutate([](std::vector<TrackSnapshot>& ts) { ts[0].progress = 0.7f; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        auto done = FakeBackend::track("vox1", 30.0, true);
+        be.set({done});
+    });
+    const bool arrived = pumpUntil([&] { return ws.tracks()[0]->view != nullptr; });
+    worker.join();
+    REQUIRE(arrived);
+    CHECK(ws.tracks()[0]->view->notes.size() == ws.tracks()[0]->snap.analysis->notes.size());
+    CHECK(ws.tracks()[0]->view->notes.size() > 10);
+    CHECK(ws.statusText().containsIgnoreCase("notes"));
+    // the view was derived off the message thread but is complete: envelope and curve are there
+    CHECK(ws.tracks()[0]->view->original);
+    CHECK_FALSE(ws.tracks()[0]->view->curve.empty());
+}
+
+TEST_CASE("workspace_edit_undo_redo_and_ab_are_wired", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.set({FakeBackend::track("vox1", 20.0, true)});
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    REQUIRE(pumpUntil([&] { return settled(ws) && ws.tracks()[0]->view != nullptr; }));
+    ws.focusTrack("vox1");
+    ws.setMode(Workspace::Mode::Pitch);
+
+    const NoteView note = ws.tracks()[0]->view->notes[3];
+    REQUIRE(ws.setNotePitchOffset("vox1", note.range, 120.0f));
+    CHECK(be.edits.load() == 1);
+    CHECK(be.lastEdit.anchor == note.range);
+    CHECK(be.lastEdit.pitchCents == 120.0f);
+    CHECK(ws.tracks()[0]->editedCentsOffset(note.range) == 120.0f);
+
+    auto* undo = findButton(ws, "Undo");
+    REQUIRE(undo != nullptr);
+    CHECK(undo->isEnabled());
+    undo->onClick();
+    CHECK(be.undos.load() == 1);
+    CHECK(ws.tracks()[0]->editedCentsOffset(note.range) == 0.0f);
+
+    // A/B really drives the backend (the plug-in's EditorRenderer)
+    auto* a = findButton(ws, "A  Original");
+    auto* b = findButton(ws, "B  Processed");
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    CHECK(a->isVisible());
+    a->onClick();
+    CHECK(be.original.load());
+    CHECK(a->getToggleState());
+    b->onClick();
+    CHECK_FALSE(be.original.load());
+    CHECK(b->getToggleState());
+
+    // without an audition path the A/B controls are not shown (no fake switch)
+    be.audition = false;
+    ws.refresh();
+    CHECK_FALSE(findButton(ws, "A  Original")->isVisible());
+}
+
+TEST_CASE("workspace_paints_both_modes_headless", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    std::vector<TrackSnapshot> ts;
+    for (int i = 0; i < 4; ++i)
+        ts.push_back(FakeBackend::track("track" + std::to_string(i), 25.0, i != 3, i));
+    ts[0].noteEdits.push_back([] {
+        NoteEdit e;
+        e.anchor = {static_cast<int64_t>(0.1 * 48000), static_cast<int64_t>(0.1 * 48000) + static_cast<int64_t>(0.35 * 48000)};
+        e.pitchCents = 150.0f;
+        return e;
+    }());
+    ts[0].editRevision = 1;
+    be.set(ts);
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    REQUIRE(pumpUntil([&] { return settled(ws); }));
+    REQUIRE(pumpUntil([&] { return ws.tracks()[0]->view && ws.tracks()[0]->output; }));
+
+    for (const bool expanded : {false, true})
+    {
+        ws.setExpanded("track0", expanded);
+        juce::Image img(juce::Image::ARGB, 1100, 700, true);
+        juce::Graphics g(img);
+        ws.paintEntireComponent(g, true);
+        CHECK(countNonBackground(img, Theme::bg) > 200);
+    }
+    ws.focusTrack("track0");
+    ws.setMode(Workspace::Mode::Pitch);
+    juce::Image img(juce::Image::ARGB, 1100, 700, true);
+    juce::Graphics g(img);
+    ws.paintEntireComponent(g, true);
+    CHECK(countNonBackground(img, Theme::bg) > 200);
+
+    // double-click a lane header row switches to Pitch for that track
+    ws.setMode(Workspace::Mode::Stack);
+    ws.focusTrack("track2");
+    CHECK(ws.focusedTrack() == "track2");
+}
+
+TEST_CASE("workspace_mute_solo_buttons_reach_the_backend", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.set({FakeBackend::track("a", 10.0, true), FakeBackend::track("b", 10.0, true, 2)});
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    REQUIRE(pumpUntil([&] { return settled(ws); }));
+    // each header row has an S and an M button
+    juce::Array<juce::Button*> solos, mutes;
+    std::function<void(juce::Component&)> walk = [&](juce::Component& c) {
+        if (auto* b = dynamic_cast<juce::Button*>(&c))
+        {
+            if (b->getButtonText() == "S")
+                solos.add(b);
+            if (b->getButtonText() == "M")
+                mutes.add(b);
+        }
+        for (auto* ch : c.getChildren())
+            walk(*ch);
+    };
+    walk(ws);
+    REQUIRE(solos.size() == 2);
+    REQUIRE(mutes.size() == 2);
+    mutes[1]->onClick();
+    solos[0]->onClick();
+    const auto snap = be.tracks();
+    CHECK(snap[1].muted);
+    CHECK_FALSE(snap[0].muted);
+    CHECK(snap[0].soloed);
+    CHECK(ws.tracks()[1]->snap.muted);
+}

@@ -71,7 +71,7 @@ foreach(t HvdaEditor HvdaLive)
     PUBLIC juce::juce_recommended_config_flags)
 endforeach()
 
-target_link_libraries(HvdaEditor PRIVATE hvda_plugin_core)
+target_link_libraries(HvdaEditor PRIVATE hvda_plugin_core hvda_ui_juce)
 # ARA SDK 2.2 vs JUCE 8.0.17 file-name shim (see plugin/ara_compat/.../ARAChannelFormat.cpp).
 target_include_directories(HvdaEditor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ara_compat")
 target_compile_definitions(HvdaEditor PUBLIC

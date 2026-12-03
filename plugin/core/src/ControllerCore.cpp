@@ -98,6 +98,7 @@ ControllerCore::~ControllerCore()
 
 void ControllerCore::notifySource(const std::string& id) const
 {
+    uiGeneration_.fetch_add(1);
     if (cfg_.onSourceStatus)
     {
         try
@@ -112,6 +113,7 @@ void ControllerCore::notifySource(const std::string& id) const
 
 void ControllerCore::notifyMod(const std::string& id) const
 {
+    uiGeneration_.fetch_add(1);
     if (cfg_.onModificationChanged)
     {
         try
@@ -677,6 +679,7 @@ void ControllerCore::modificationDestroyed(const std::string& modId)
             mods_.erase(it);
         }
         mirrorDirty_ = true;
+        refreshAnySoloLocked();
     }
     if (h)
     {
@@ -1070,6 +1073,119 @@ std::vector<CrudeNote> ControllerCore::notesFor(const std::string& modId) const
     if (s == sources_.end() || !s->second->analysis)
         return {};
     return s->second->analysis->notes;
+}
+
+std::shared_ptr<const AnalysedSource> ControllerCore::analysisFor(const std::string& modId) const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    auto m = mods_.find(modId);
+    if (m == mods_.end())
+        return nullptr;
+    auto s = sources_.find(m->second->sourceId());
+    return s == sources_.end() ? nullptr : s->second->analysis;
+}
+
+ControllerCore::EditSnapshot ControllerCore::editSnapshot(const std::string& modId) const
+{
+    EditSnapshot out;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!model_.contains(modId))
+        return out;
+    const EditList& l = model_.editsFor(modId);
+    out.revision = l.revision();
+    out.canUndo = !l.ops().empty();
+    out.canRedo = !l.redoOps().empty();
+    const NoteEditStore store = NoteEditStore::fromEditList(l);
+    for (const auto& e : store.edits())
+        out.noteEdits.push_back(e.edit);
+    return out;
+}
+
+bool ControllerCore::readOutputMono(const std::string& modId, int64_t start, int n, float* dst) const
+{
+    std::shared_ptr<ModHandle> h;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto m = mods_.find(modId);
+        if (m == mods_.end())
+            return false;
+        h = m->second;
+    }
+    auto g = h->acquire();
+    if (!g || !g->cache || n <= 0)
+        return false;
+    const int ch = std::min(g->cache->channels(), 2);
+    float scratch[2][512];
+    for (int off = 0; off < n; off += 512)
+    {
+        const int m = std::min(512, n - off);
+        float* planes[2] = {scratch[0], scratch[1]};
+        g->cache->read(start + off, planes, ch, m);
+        for (int i = 0; i < m; ++i)
+            dst[off + i] = ch == 2 ? 0.5f * (scratch[0][i] + scratch[1][i]) : scratch[0][i];
+    }
+    return true;
+}
+
+bool ControllerCore::renderPending(const std::string& modId) const
+{
+    std::shared_ptr<ModHandle> h;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto m = mods_.find(modId);
+        if (m == mods_.end())
+            return false;
+        h = m->second;
+    }
+    auto g = h->acquire();
+    return g && g->cache && g->cache->isPending(0, g->cache->length());
+}
+
+void ControllerCore::refreshAnySoloLocked()
+{
+    bool any = false;
+    for (const auto& m : mods_)
+        any = any || m.second->soloed();
+    anySolo_.store(any);
+}
+
+void ControllerCore::setTrackMute(const std::string& modId, bool on)
+{
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto m = mods_.find(modId);
+        if (m == mods_.end())
+            return;
+        m->second->muted_.store(on);
+    }
+    notifyMod(modId);
+}
+
+void ControllerCore::setTrackSolo(const std::string& modId, bool on)
+{
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto m = mods_.find(modId);
+        if (m == mods_.end())
+            return;
+        m->second->solo_.store(on);
+        refreshAnySoloLocked();
+    }
+    notifyMod(modId);
+}
+
+bool ControllerCore::trackMuted(const std::string& modId) const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    auto m = mods_.find(modId);
+    return m != mods_.end() && m->second->muted();
+}
+
+bool ControllerCore::trackSoloed(const std::string& modId) const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    auto m = mods_.find(modId);
+    return m != mods_.end() && m->second->soloed();
 }
 
 std::optional<SessionState> ControllerCore::snapshot() const
