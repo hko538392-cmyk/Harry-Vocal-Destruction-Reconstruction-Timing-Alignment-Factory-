@@ -16,6 +16,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_test_support PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# Plugin controller-adapter tests (fake ARA host layer; the ARA TestHost needs full Xcode). A separate
+# executable: hvda_tests replaces global operator new for its allocation-counting render tests.
+add_executable(hvda_plugin_tests plugin/doc_controller_test.cpp plugin/playback_renderer_test.cpp)
+target_link_libraries(hvda_plugin_tests PRIVATE hvda_plugin_core hvda_test_support Catch2::Catch2WithMain)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(hvda_plugin_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 include(Catch)
 catch_discover_tests(hvda_tests)
+catch_discover_tests(hvda_plugin_tests)

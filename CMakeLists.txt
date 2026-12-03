@@ -49,6 +49,8 @@ add_subdirectory(dsp)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/spike/CMakeLists.txt")
   add_subdirectory(tools/spike)
 endif()
+# Framework-free plugin core (no JUCE): always built, so tests/plugin runs in every config incl. sanitizers.
+add_subdirectory(plugin/core)
 add_subdirectory(tests)
 
 if(HVDA_BUILD_PLUGIN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin/CMakeLists.txt")

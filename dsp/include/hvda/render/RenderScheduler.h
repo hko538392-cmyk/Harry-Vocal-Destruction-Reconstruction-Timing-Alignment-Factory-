@@ -19,6 +19,48 @@ namespace hvda
 /// captures. May throw: the region then keeps its last good render.
 using RenderFn = std::function<void(const RenderRegion&, AudioBuffer& out)>;
 
+class RenderScheduler;
+
+/// A fixed set of render worker threads shared by any number of RenderSchedulers (one per
+/// modification), so a document with N modifications runs `workers` threads, not workers x N.
+/// Workers visit the registered schedulers round-robin and run one job at a time from whichever has
+/// queued work (each scheduler still orders its own queue by its priority window).
+/// The pool must outlive every scheduler attached to it.
+class RenderPool
+{
+public:
+    explicit RenderPool(int workers);
+    ~RenderPool(); ///< stops and joins the workers; every scheduler must already be gone
+    RenderPool(const RenderPool&) = delete;
+    RenderPool& operator=(const RenderPool&) = delete;
+
+    int workers() const noexcept { return static_cast<int>(threads_.size()); }
+    /// Number of schedulers currently attached (diagnostics / tests).
+    size_t attachedCount() const;
+
+private:
+    friend class RenderScheduler;
+    struct Entry
+    {
+        RenderScheduler* sched = nullptr;
+        int inFlight = 0;
+        bool removing = false;
+    };
+    void attach(RenderScheduler* s);
+    /// Detaches `s` and waits until no worker is inside it any more.
+    void detach(RenderScheduler* s);
+    /// New work may be available.
+    void notify();
+    void loop();
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_, idleCv_;
+    std::vector<std::unique_ptr<Entry>> entries_;
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
+};
+
 /// Background re-rendering into a RenderCache.
 ///
 /// Queue. invalidate() makes `region` pending and queues it. Non-stale jobs are pairwise disjoint: an
@@ -33,16 +75,21 @@ using RenderFn = std::function<void(const RenderRegion&, AudioBuffer& out)>;
 class RenderScheduler
 {
 public:
+    /// Owns a private pool of `workers` threads.
     RenderScheduler(RenderCache& cache, int workers, RenderFn fn);
-    ~RenderScheduler(); ///< cancelAll(), then joins the workers (waits only for renders already running)
+    /// Runs its jobs on a shared pool (which must outlive the scheduler).
+    RenderScheduler(RenderCache& cache, RenderPool& pool, RenderFn fn);
+    ~RenderScheduler(); ///< cancelAll(), then detaches from the pool (waits only for its renders already running)
     RenderScheduler(const RenderScheduler&) = delete;
     RenderScheduler& operator=(const RenderScheduler&) = delete;
 
     void invalidate(RenderRegion region);
     void setPriorityWindow(int64_t start, int64_t end);
     /// Blocks until no current render overlaps [s, e), then returns true unless a render that overlaps it
-    /// FAILED (RenderFn threw, or its output was rejected / could not be published): that returns false
-    /// at once. A failed span stays marked until a later invalidate or cancelAll covers it; the cache
+    /// FAILED (RenderFn threw, or its output was rejected / could not be published): that returns false.
+    /// A render whose output was entirely superseded by a newer published render is NOT a failure
+    /// (RenderCache::PublishResult::Superseded), so non-monotone invalidate revisions cannot make it
+    /// fail spuriously. A failed span stays marked until a later invalidate or cancelAll covers it; the cache
     /// keeps its last good audio. Also false when the timeout expires first.
     bool waitFor(int64_t s, int64_t e, std::chrono::milliseconds timeout);
     /// Drops every queued job and discards the results of running ones; the cache keeps its last good
@@ -65,9 +112,10 @@ private:
         bool stale = false;
     };
 
-    void workerLoop();
+    friend class RenderPool;
+    /// Runs one queued job on the calling (pool) thread; false when there was none.
+    bool runOne();
     std::shared_ptr<Job> pickLocked();
-    bool hasQueuedLocked() const;
     std::shared_ptr<Job> makeJobLocked(const RenderRegion& r);
     void dropStaleLocked(const std::shared_ptr<Job>& j) noexcept;
     void clearFailedLocked(int64_t a, int64_t b);
@@ -75,14 +123,15 @@ private:
 
     RenderCache& cache_;
     RenderFn fn_;
+    std::unique_ptr<RenderPool> ownPool_; ///< set by the `workers` constructor only
+    RenderPool* pool_ = nullptr;
     std::mutex mu_;
-    std::condition_variable workCv_, doneCv_;
+    std::condition_variable doneCv_;
     std::vector<std::shared_ptr<Job>> jobs_; ///< queued + running (running may be stale)
     int64_t winStart_ = 0, winEnd_ = 0;
     uint64_t seq_ = 0;
     std::vector<Span> failedSpans_;
     std::atomic<uint64_t> failed_{0};
     bool stop_ = false;
-    std::vector<std::thread> threads_;
 };
 } // namespace hvda
