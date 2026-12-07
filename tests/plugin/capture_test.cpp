@@ -353,7 +353,8 @@ TEST_CASE("capture_change_detection_tolerance: float noise never re-captures, a 
     const Planar noisy = play(e, tl, 0, len, 512, true, true, [&](int, int64_t, float v) { return v * (1.0f + 1.0e-7f) + noise(rng); });
     // the pass output: float noise never switches the output to the live input (processed everywhere)
     int64_t notRendered = 0;
-    for (int64_t p = 0; p < len; ++p)
+    // (the last crossfadeSeconds fade back to the live input: no render exists past the capture's end)
+    for (int64_t p = 0; p < len - sec(0.01); ++p)
         notRendered += bitEqual(noisy[0][static_cast<size_t>(p)], renderedAt(e, 0, p)) ? 0 : 1;
     CHECK(notRendered == 0);
     e.requestReanalysis();
@@ -1044,4 +1045,175 @@ TEST_CASE("capture_timeline_window: a late project start gets an origin; playbac
     REQUIRE(r.setState(state.data(), state.size()).applied);
     REQUIRE(r.waitUntilLoaded(kWait));
     CHECK(r.status().timelineOrigin == sec(9.0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fix round 2
+
+namespace
+{
+std::vector<char> fileBytes(const std::filesystem::path& p)
+{
+    std::ifstream in(p, std::ios::binary);
+    return std::vector<char>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+size_t subdirCount(const std::filesystem::path& root)
+{
+    size_t n = 0;
+    for (const auto& d : std::filesystem::directory_iterator(root))
+        n += d.is_directory() ? 1 : 0;
+    return n;
+}
+} // namespace
+
+TEST_CASE("capture_pending_restore_never_writes_the_restored_file: blocks during a load are dropped", "[capture][fix2]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    const int64_t len = static_cast<int64_t>(tl.frames());
+    auto cfg = testConfig(dir.path);
+    std::vector<uint8_t> state;
+    std::filesystem::path file;
+    {
+        CaptureEngine a(cfg);
+        a.prepare(kSr, 512, 1);
+        play(a, tl, 0, len, 512);
+        REQUIRE(a.waitUntilSettled(kWait));
+        state = a.getState();
+        file = a.captureDir() / CaptureStore::kFileName;
+    }
+    const std::vector<char> orig = fileBytes(file);
+    REQUIRE(orig.size() > 44);
+
+    auto slow = cfg;
+    slow.loadDelayForTest = 300ms;
+    CaptureEngine b(slow);
+    b.prepare(kSr, 512, 1);
+    REQUIRE(b.setState(state.data(), state.size()).applied);
+    std::this_thread::sleep_for(50ms); // the worker is inside the first load
+    REQUIRE(b.setState(state.data(), state.size()).applied); // supersedes it (a host restoring twice)
+    // the transport plays while the restore is still loading (another section of the timeline)
+    AudioBuffer other = tl;
+    for (auto& v : other.data[0])
+        v = -v;
+    play(b, other, 0, sec(1.0), 512);
+    REQUIRE(b.waitUntilLoaded(kWait));
+    REQUIRE(b.waitUntilCaptured(kWait));
+    CHECK(fileBytes(file) == orig); // never truncated / re-created / written by the dropped blocks
+    const CaptureStatus st = b.status();
+    CHECK_FALSE(st.filesMissing);
+    CHECK(st.changes == 0);
+    CHECK(spansOf(b) == std::vector<IntervalSet::Interval>{{0, len}});
+    REQUIRE(b.waitUntilSettled(kWait));
+    CHECK(b.playableSpans().intervals() == std::vector<IntervalSet::Interval>{{0, len}});
+}
+
+TEST_CASE("capture_superseded_restore_leaves_no_orphan_fork", "[capture][fix2]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    const int64_t len = static_cast<int64_t>(tl.frames());
+    auto cfg = testConfig(dir.path);
+    CaptureEngine a(cfg); // keeps the session open: every restore of its state forks
+    a.prepare(kSr, 512, 1);
+    play(a, tl, 0, len, 512);
+    REQUIRE(a.waitUntilSettled(kWait));
+    const std::vector<uint8_t> state = a.getState();
+    REQUIRE(subdirCount(dir.path) == 1);
+
+    auto slow = cfg;
+    slow.loadDelayForTest = 300ms;
+    CaptureEngine b(slow);
+    REQUIRE(b.setState(state.data(), state.size()).applied);
+    std::this_thread::sleep_for(50ms);
+    REQUIRE(b.setState(state.data(), state.size()).applied);
+    REQUIRE(b.waitUntilLoaded(kWait));
+    CHECK(b.status().forked);
+    CHECK(subdirCount(dir.path) == 2); // a's session and b's one fork; the superseded fork is gone
+}
+
+TEST_CASE("capture_crossfade_render_live_switch_has_no_click: deterministic offline", "[capture][fix2]")
+{
+    const AudioBuffer tl = timelineTrack(1);
+    const int64_t len = static_cast<int64_t>(tl.frames());
+    // the render is the capture times a gain (1.5 for the +500-cent edit): a big, known render/live gap
+    const auto override = [](const RenderJobInputs& in, const RenderRegion& r, AudioBuffer& out) {
+        const AudioBuffer& a = *in.source->audio;
+        float cents = 0.0f;
+        for (const auto& k : in.pitch.cents)
+            cents = std::max(cents, k.second);
+        const float g = 1.0f + cents / 1000.0f;
+        out.sampleRate = a.sampleRate;
+        out.channels = a.channels;
+        out.data.assign(a.data.size(), {});
+        for (size_t c = 0; c < a.data.size(); ++c)
+        {
+            out.data[c].assign(a.data[c].begin() + r.start, a.data[c].begin() + r.end);
+            for (auto& v : out.data[c])
+                v *= g;
+        }
+    };
+    const auto maxJump = [](const std::vector<float>& x, int64_t a, int64_t b) {
+        double m = 0.0;
+        for (int64_t p = a + 1; p < b; ++p)
+            m = std::max(m, static_cast<double>(std::fabs(x[static_cast<size_t>(p)] - x[static_cast<size_t>(p - 1)])));
+        return m;
+    };
+    // One scenario: capture, edit the first note, then a pass on which the track changes (to a constant)
+    // from a block boundary X inside that note: the output switches from the render to the live input.
+    const auto scenario = [&](bool realtime, int64_t& X, std::vector<float>& renderRef) {
+        TempDir dir;
+        auto cfg = testConfig(dir.path);
+        cfg.idleRefreshSeconds = 1.0e6;
+        cfg.renderOverride = override;
+        CaptureEngine e(cfg);
+        e.prepare(kSr, 512, 1);
+        play(e, tl, 0, len, 512);
+        REQUIRE(e.waitUntilCaptured(kWait));
+        e.requestReanalysis();
+        REQUIRE(e.waitUntilSettled(kWait));
+        const auto notes = e.core().notesFor(CaptureEngine::kModId);
+        REQUIRE_FALSE(notes.empty());
+        const SampleRange note = notes[0].range;
+        REQUIRE(note.end - note.start > sec(0.2));
+        REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(note, 500.0f)) != 0);
+        REQUIRE(e.core().waitForRender(*e.handle(), 0, len, kWait));
+        X = (note.start + (note.end - note.start) / 4) / 512 * 512;
+        const int64_t Y = note.end;
+        renderRef.assign(static_cast<size_t>(len), 0.0f);
+        for (int64_t p = 0; p < len; ++p)
+            renderRef[static_cast<size_t>(p)] = renderedAt(e, 0, p);
+        const Planar out = play(e, tl, 0, len, 512, realtime, true, [&](int, int64_t p, float v) { return p >= X && p < Y ? 1.0f : v; });
+        CHECK(e.status().liveOverrides > 0);
+        return out[0];
+    };
+
+    for (const bool realtime : {true, false})
+    {
+        INFO((realtime ? "realtime" : "offline"));
+        int64_t X = 0;
+        std::vector<float> r;
+        const std::vector<float> out = scenario(realtime, X, r);
+        const int64_t w0 = X - 1024, w1 = X + 2048;
+        // a hard switch would jump from the render (1.5 x the take) to 1.0 at X
+        const double hard = std::fabs(r[static_cast<size_t>(X - 1)] - 1.0f);
+        const double bound = 1.5 * maxJump(r, w0, w1) + 0.01; // the signals' own steps + the fade's slope
+        REQUIRE(hard > 2.0 * bound);
+        CHECK(maxJump(out, w0, w1) < bound);
+        // before the switch: the render; once the fade is over: the live input, bit for bit
+        for (int64_t p = w0; p < X; ++p)
+            REQUIRE(bitEqual(out[static_cast<size_t>(p)], r[static_cast<size_t>(p)]));
+        for (int64_t p = X + sec(0.01); p < w1; ++p)
+            REQUIRE(out[static_cast<size_t>(p)] == 1.0f);
+        if (!realtime)
+        {
+            // a bounce is deterministic: the same session bounced again gives the same samples
+            int64_t X2 = 0;
+            std::vector<float> r2;
+            const std::vector<float> again = scenario(false, X2, r2);
+            CHECK(X2 == X);
+            CHECK(std::memcmp(again.data(), out.data(), out.size() * sizeof(float)) == 0);
+        }
+    }
 }

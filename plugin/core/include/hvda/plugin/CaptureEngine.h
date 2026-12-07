@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <optional>
 #include <string>
 #include <thread>
@@ -198,6 +199,11 @@ public:
         /// analysed capture (never a stale render).
         double changeGraceSeconds = 0.5;
         double changePersistSeconds = 0.2;
+        /// Crossfade between the render and the live input wherever the output switches (a C1 override,
+        /// a playable span's start / end): allocation-free, deterministic (offline too). The fade law is
+        /// equal-power for uncorrelated signals and linear for correlated ones (blended by the block's
+        /// correlation), so identical signals never get a +3 dB bump; a bit-identical sample passes as is.
+        double crossfadeSeconds = 0.01;
         int64_t fingerprintChunkFrames = int64_t{1} << 18; ///< manifest fingerprint granularity (~5.5 s at 48 kHz)
         std::chrono::milliseconds loadDelayForTest{0};      ///< tests: the worker waits this long before a load
         /// Change detection: a block of live input differs from the capture when the RMS of the difference
@@ -308,6 +314,9 @@ private:
     bool gapPending_ = true;
     std::vector<std::vector<float>> scratch_;
     std::array<float*, kMaxChannels> scratchPtrs_{};
+    std::vector<uint8_t> mask_;                       ///< per sample of a sub-block: plays the render
+    double fadeGain_ = 0.0;                           ///< render weight (0 live, 1 render), carried across blocks
+    int64_t fadeNext_ = std::numeric_limits<int64_t>::min(); ///< capture sample after the last output block
     std::atomic<double> storeRate_{0.0}; ///< 0 until the first capture / a restore
     std::atomic<uint64_t> dropped_{0};
     std::atomic<uint64_t> liveOverrides_{0};
