@@ -26,11 +26,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_plugin_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# HVDA Editor for Logic capture engine (non-ARA auto-capture). Its own executable: it replaces global
+# operator new for the audio-thread allocation test.
+add_executable(hvda_capture_tests plugin/capture_test.cpp)
+target_link_libraries(hvda_capture_tests PRIVATE hvda_plugin_core hvda_test_support Catch2::Catch2WithMain)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(hvda_capture_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # Editor workspace tests (headless JUCE components with a fake backend) and the local perf harness
 # (not a ctest: frame times are only meaningful on the developer's machine, Release build).
 if(TARGET hvda_ui_juce)
   add_executable(hvda_ui_tests plugin/workspace_test.cpp)
-  target_link_libraries(hvda_ui_tests PRIVATE hvda_ui_juce hvda_test_support Catch2::Catch2WithMain)
+  target_link_libraries(hvda_ui_tests PRIVATE hvda_ui_juce hvda_logic_ui hvda_test_support Catch2::Catch2WithMain)
   add_executable(hvda_ui_perf plugin/workspace_perf.cpp)
   target_link_libraries(hvda_ui_perf PRIVATE hvda_ui_juce hvda_test_support)
   # the tests / harness pump the message loop themselves
@@ -46,6 +54,7 @@ list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 include(Catch)
 catch_discover_tests(hvda_tests)
 catch_discover_tests(hvda_plugin_tests)
+catch_discover_tests(hvda_capture_tests)
 if(TARGET hvda_ui_tests)
   catch_discover_tests(hvda_ui_tests)
 endif()

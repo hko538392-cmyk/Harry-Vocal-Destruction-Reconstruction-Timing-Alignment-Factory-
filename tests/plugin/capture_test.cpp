@@ -1,0 +1,674 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "FakeHost.h"
+
+#include <hvda/plugin/CaptureEngine.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <new>
+#include <random>
+#include <thread>
+#include <vector>
+
+// HVDA Editor for Logic (non-ARA, auto-capture): CaptureEngine end to end, driven the way the JUCE shell
+// drives it (processBlock with the host playhead, get/setStateInformation, the editor timer). A separate
+// executable because it replaces global operator new for the audio-thread allocation test.
+
+// ---- allocation hook (as render_read_no_alloc): counts operator new / delete on a thread that set
+// g_countAllocs.
+namespace
+{
+thread_local bool g_countAllocs = false;
+std::atomic<long> g_allocCount{0};
+
+void* countedAlloc(std::size_t n, std::size_t align)
+{
+    if (g_countAllocs)
+        g_allocCount.fetch_add(1, std::memory_order_relaxed);
+    if (n == 0)
+        n = 1;
+    void* p = nullptr;
+    if (align <= alignof(std::max_align_t))
+        p = std::malloc(n);
+    else if (posix_memalign(&p, align, n) != 0)
+        p = nullptr;
+    if (!p)
+        throw std::bad_alloc();
+    return p;
+}
+void countedFree(void* p) noexcept
+{
+    if (g_countAllocs && p)
+        g_allocCount.fetch_add(1, std::memory_order_relaxed);
+    std::free(p);
+}
+} // namespace
+
+// NOLINTBEGIN
+void* operator new(std::size_t n) { return countedAlloc(n, 0); }
+void* operator new[](std::size_t n) { return countedAlloc(n, 0); }
+void* operator new(std::size_t n, std::align_val_t a) { return countedAlloc(n, static_cast<std::size_t>(a)); }
+void* operator new[](std::size_t n, std::align_val_t a) { return countedAlloc(n, static_cast<std::size_t>(a)); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept { try { return countedAlloc(n, 0); } catch (...) { return nullptr; } }
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept { try { return countedAlloc(n, 0); } catch (...) { return nullptr; } }
+void operator delete(void* p) noexcept { countedFree(p); }
+void operator delete[](void* p) noexcept { countedFree(p); }
+void operator delete(void* p, std::size_t) noexcept { countedFree(p); }
+void operator delete[](void* p, std::size_t) noexcept { countedFree(p); }
+void operator delete(void* p, std::align_val_t) noexcept { countedFree(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { countedFree(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { countedFree(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { countedFree(p); }
+// NOLINTEND
+
+using namespace hvda;
+using namespace hvda::plugin;
+using namespace hvda::test;
+using namespace std::chrono_literals;
+
+namespace
+{
+constexpr auto kWait = 120000ms; // Debug ASan analyses slowly
+constexpr double kSr = 48000.0;
+
+int64_t sec(double s)
+{
+    return static_cast<int64_t>(std::llround(s * kSr));
+}
+
+bool bitEqual(float a, float b)
+{
+    return std::memcmp(&a, &b, sizeof a) == 0;
+}
+
+/// The host's track: a sung-like timeline (silence, two phrases on different pitches).
+AudioBuffer timelineTrack(int channels = 1)
+{
+    auto a = phrase(kSr, 220.0, 330.0);
+    auto b = phrase(kSr, 262.0, 392.0);
+    AudioBuffer t;
+    t.sampleRate = kSr;
+    t.channels = channels;
+    t.data.assign(static_cast<size_t>(channels), {});
+    std::vector<float> mono(static_cast<size_t>(sec(0.2)), 0.0f);
+    mono.insert(mono.end(), a->data[0].begin(), a->data[0].end());
+    mono.insert(mono.end(), b->data[0].begin(), b->data[0].end());
+    for (int c = 0; c < channels; ++c)
+    {
+        t.data[static_cast<size_t>(c)] = mono;
+        if (c == 1)
+            for (auto& v : t.data[1])
+                v *= 0.5f;
+    }
+    return t;
+}
+
+CaptureEngine::Config testConfig(const std::filesystem::path& root)
+{
+    CaptureEngine::Config c;
+    c.capturesRoot = root;
+    c.confirmSeconds = 0.02;
+    c.idleRefreshSeconds = 0.02;
+    c.refreshSeconds = 1000.0; // refresh only when capture idles (deterministic for the tests)
+    c.renderWorkers = 2;
+    c.analysisWorkers = 1;
+    c.offlineTimeout = kWait;
+    return c;
+}
+
+/// What the host plays at timeline position p (silence outside the track).
+float inputAt(const AudioBuffer& tl, int c, int64_t p)
+{
+    if (p < 0 || p >= static_cast<int64_t>(tl.frames()))
+        return 0.0f;
+    return tl.data[static_cast<size_t>(std::min<int>(c, static_cast<int>(tl.data.size()) - 1))][static_cast<size_t>(p)];
+}
+
+using Planar = std::vector<std::vector<float>>;
+
+/// Plays [from, to) through the engine in host blocks, the way the shell's processBlock does. Returns the
+/// output (planar, to - from frames). `stopAfter` sends one stopped block afterwards.
+Planar play(CaptureEngine& e, const AudioBuffer& tl, int64_t from, int64_t to, int block, bool realtime = true,
+            bool stopAfter = true, const std::function<float(int, int64_t, float)>& alter = {})
+{
+    const int ch = static_cast<int>(tl.data.size());
+    Planar out(static_cast<size_t>(ch), std::vector<float>(static_cast<size_t>(std::max<int64_t>(0, to - from)), 0.0f));
+    Planar io(static_cast<size_t>(ch), std::vector<float>(static_cast<size_t>(block), 0.0f));
+    std::vector<float*> ptrs(static_cast<size_t>(ch));
+    for (int64_t pos = from; pos < to; pos += block)
+    {
+        const int n = static_cast<int>(std::min<int64_t>(block, to - pos));
+        for (int c = 0; c < ch; ++c)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                float v = inputAt(tl, c, pos + i);
+                if (alter)
+                    v = alter(c, pos + i, v);
+                io[static_cast<size_t>(c)][static_cast<size_t>(i)] = v;
+            }
+            ptrs[static_cast<size_t>(c)] = io[static_cast<size_t>(c)].data();
+        }
+        e.process(ptrs.data(), ch, n, CaptureTransport{true, true, pos}, realtime);
+        for (int c = 0; c < ch; ++c)
+            std::copy(io[static_cast<size_t>(c)].begin(), io[static_cast<size_t>(c)].begin() + n,
+                      out[static_cast<size_t>(c)].begin() + (pos - from));
+    }
+    if (stopAfter)
+    {
+        for (int c = 0; c < ch; ++c)
+            ptrs[static_cast<size_t>(c)] = io[static_cast<size_t>(c)].data();
+        e.process(ptrs.data(), ch, std::min(block, 64), CaptureTransport{false, true, to}, realtime);
+    }
+    return out;
+}
+
+/// The capture WAV as written (interleaved float32 after the 44-byte header).
+struct CaptureFile
+{
+    int channels = 0;
+    int64_t frames = 0;
+    std::vector<float> data;
+    float at(int c, int64_t f) const { return f < frames ? data[static_cast<size_t>(f * channels + c)] : 0.0f; }
+};
+CaptureFile readCapture(const std::filesystem::path& file)
+{
+    CaptureFile cf;
+    std::ifstream in(file, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    REQUIRE(bytes.size() >= 44);
+    REQUIRE(std::memcmp(bytes.data(), "RIFF", 4) == 0);
+    REQUIRE(std::memcmp(bytes.data() + 8, "WAVE", 4) == 0);
+    cf.channels = static_cast<unsigned char>(bytes[22]);
+    cf.frames = static_cast<int64_t>((bytes.size() - 44) / (static_cast<size_t>(cf.channels) * 4));
+    cf.data.resize(static_cast<size_t>(cf.frames * cf.channels));
+    std::memcpy(cf.data.data(), bytes.data() + 44, cf.data.size() * sizeof(float));
+    return cf;
+}
+
+std::vector<IntervalSet::Interval> spansOf(const CaptureEngine& e)
+{
+    std::vector<IntervalSet::Interval> v;
+    for (const auto& s : e.status().spans)
+        v.emplace_back(s.start, s.end);
+    return v;
+}
+
+/// The rendered (processed) audio the core serves at timeline position p, channel c.
+float renderedAt(const CaptureEngine& e, int c, int64_t p)
+{
+    auto g = e.handle()->acquire();
+    REQUIRE(g);
+    float v = 0.0f;
+    std::vector<float> chans(static_cast<size_t>(g->cache->channels()));
+    std::vector<float*> ptrs(chans.size());
+    for (size_t k = 0; k < chans.size(); ++k)
+        ptrs[k] = &chans[k];
+    g->cache->read(p, ptrs.data(), static_cast<int>(ptrs.size()), 1);
+    v = chans[static_cast<size_t>(std::min<int>(c, static_cast<int>(chans.size()) - 1))];
+    return v;
+}
+} // namespace
+
+TEST_CASE("capture_places_audio_on_timeline: playhead jumps, loops and two passes merge", "[capture]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(2);
+    CaptureEngine e(testConfig(dir.path));
+    e.prepare(kSr, 512, 2);
+    CHECK_FALSE(e.status().captured); // armed: nothing to press
+
+    // pass 1: a section, then a locate (jump) to a later section
+    play(e, tl, sec(0.5), sec(1.0), 512, true, false);
+    play(e, tl, sec(1.8), sec(2.2), 480); // the playhead jumped: no stop in between
+    // a cycle (loop) over [1.2 s, 1.4 s), played twice: the second lap matches what is stored
+    play(e, tl, sec(1.2), sec(1.4), 256, true, false);
+    play(e, tl, sec(1.2), sec(1.4), 256);
+    // a scrub / stutter shorter than confirmSeconds is never captured
+    play(e, tl, sec(0.1), sec(0.1) + 300, 300);
+    REQUIRE(e.waitUntilSettled(kWait));
+    CHECK(spansOf(e) == std::vector<IntervalSet::Interval>{{sec(0.5), sec(1.0)}, {sec(1.2), sec(1.4)}, {sec(1.8), sec(2.2)}});
+    CHECK(e.status().changes == 0); // the second lap was the same audio
+    for (const auto& s : e.status().spans)
+        CHECK(s.state == SpanState::Ready);
+
+    // pass 2 overlaps and bridges: everything merges into one span
+    play(e, tl, sec(0.9), sec(1.9), 512);
+    REQUIRE(e.waitUntilSettled(kWait));
+    CHECK(spansOf(e) == std::vector<IntervalSet::Interval>{{sec(0.5), sec(2.2)}});
+    CHECK(e.status().changes == 0);
+
+    // the store holds the host's samples at their timeline positions, bit for bit, and nothing elsewhere
+    const CaptureFile cf = readCapture(e.captureDir() / CaptureStore::kFileName);
+    REQUIRE(cf.channels == 2);
+    REQUIRE(cf.frames == sec(2.2));
+    int64_t mismatches = 0, nonzeroOutside = 0;
+    for (int64_t f = 0; f < cf.frames; ++f)
+        for (int c = 0; c < 2; ++c)
+        {
+            if (f >= sec(0.5))
+                mismatches += bitEqual(cf.at(c, f), inputAt(tl, c, f)) ? 0 : 1;
+            else
+                nonzeroOutside += cf.at(c, f) != 0.0f ? 1 : 0;
+        }
+    CHECK(mismatches == 0);
+    CHECK(nonzeroOutside == 0);
+
+    // the analysis sees the timeline: notes land inside the captured span
+    const auto notes = e.core().notesFor(CaptureEngine::kModId);
+    REQUIRE_FALSE(notes.empty());
+    for (const auto& n : notes)
+    {
+        INFO(n.range.start << " .. " << n.range.end);
+        CHECK((n.range.start >= sec(0.48) && n.range.end <= sec(2.22))); // (hop / frame granularity)
+    }
+}
+
+TEST_CASE("capture_audio_thread_no_alloc_no_lock: process() never allocates, locks or waits", "[capture]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    auto cfg = testConfig(dir.path);
+    cfg.fifoSeconds = 0.5;
+    CaptureEngine e(cfg);
+    e.prepare(kSr, 256, 1);
+
+    // capture + analyse once, with an edit, so the processed-playback path runs too
+    play(e, tl, 0, static_cast<int64_t>(tl.frames()), 256);
+    REQUIRE(e.waitUntilSettled(kWait));
+    const auto notes = e.core().notesFor(CaptureEngine::kModId);
+    REQUIRE_FALSE(notes.empty());
+    REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(notes[0].range, 150.0f)) != 0);
+    REQUIRE(e.core().waitForRender(*e.handle(), 0, static_cast<int64_t>(tl.frames()), kWait));
+    REQUIRE_FALSE(e.playableSpans().empty());
+
+    std::vector<float> buf(256, 0.0f);
+    float* io[1] = {buf.data()};
+    const auto block = [&](bool playing, int64_t pos, int n) {
+        for (int i = 0; i < n; ++i)
+            buf[static_cast<size_t>(i)] = inputAt(tl, 0, pos + i);
+        e.process(io, 1, n, CaptureTransport{playing, true, pos}, true);
+    };
+
+    const long locksBefore = e.rtLockAttempts();
+    g_allocCount = 0;
+    g_countAllocs = true;
+    for (int64_t p = 0; p < static_cast<int64_t>(tl.frames()); p += 256) // processed playback + capture compare
+        block(true, p, 256);
+    block(false, 0, 256);                       // stop marker
+    for (int64_t p = sec(3.0); p < sec(3.2); p += 100) // new capture past the end, odd block size
+        block(true, p, 100);
+    block(true, sec(0.7), 256);                 // locate
+    block(true, -512, 256);                     // pre-roll (negative positions)
+    g_countAllocs = false;
+    CHECK(g_allocCount.load() == 0);
+
+    // The worker parked while HOLDING the engine lock: the audio thread still never takes it, never
+    // waits, and a full FIFO drops blocks (counted) instead of blocking.
+    e.pauseWorkerForTest(true);
+    g_allocCount = 0;
+    g_countAllocs = true;
+    for (int64_t p = 0; p < sec(1.5); p += 256) // > fifoSeconds of audio: the FIFO fills
+        block(true, p, 256);
+    g_countAllocs = false;
+    CHECK(g_allocCount.load() == 0);
+    CHECK(e.rtLockAttempts() == locksBefore);
+    CHECK(locksBefore == 0);
+    e.pauseWorkerForTest(false);
+    CHECK(e.status().droppedBlocks > 0);
+    REQUIRE(e.waitUntilSettled(kWait)); // the dropped span was already captured; nothing is lost
+}
+
+TEST_CASE("capture_change_detection_tolerance: float noise never re-captures, a real change marks the span stale", "[capture]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    auto cfg = testConfig(dir.path);
+    cfg.idleRefreshSeconds = 1.0e6; // refresh only on request: the stale state is observable
+    CaptureEngine e(cfg);
+    e.prepare(kSr, 512, 1);
+    const int64_t len = static_cast<int64_t>(tl.frames());
+
+    play(e, tl, 0, len, 512);
+    e.requestReanalysis();
+    REQUIRE(e.waitUntilSettled(kWait));
+    const auto notes = e.core().notesFor(CaptureEngine::kModId);
+    REQUIRE(notes.size() >= 2);
+    REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(notes.back().range, 120.0f)) != 0);
+    const uint64_t loads = e.core().sourceStatus(CaptureEngine::kSourceId).loads;
+    const CaptureFile before = readCapture(e.captureDir() / CaptureStore::kFileName);
+
+    // the float-noise twin: the same audio with ~1e-6 of noise (a different but equivalent render path)
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> noise(-2.0e-6f, 2.0e-6f);
+    play(e, tl, 0, len, 512, true, true, [&](int, int64_t, float v) { return v * (1.0f + 1.0e-7f) + noise(rng); });
+    e.requestReanalysis();
+    REQUIRE(e.waitUntilSettled(kWait));
+    CHECK(e.status().changes == 0);
+    CHECK(e.core().sourceStatus(CaptureEngine::kSourceId).loads == loads); // no re-read, no re-analysis
+    for (const auto& s : e.status().spans)
+        CHECK(s.state == SpanState::Ready);
+    const CaptureFile same = readCapture(e.captureDir() / CaptureStore::kFileName);
+    CHECK(same.data == before.data); // nothing re-written
+
+    // a real change: the user re-recorded the second phrase a fourth higher
+    const int64_t c0 = sec(1.3), c1 = sec(2.4);
+    const auto alt = phrase(kSr, 349.0, 523.0);
+    const auto changed = [&](int, int64_t p, float v) {
+        return p >= c0 && p < c1 && p - c0 < static_cast<int64_t>(alt->frames()) ? alt->data[0][static_cast<size_t>(p - c0)] : v;
+    };
+    play(e, tl, 0, len, 512, true, true, changed);
+    REQUIRE(e.waitUntilCaptured(kWait)); // the worker compares asynchronously
+    const CaptureStatus st = e.status();
+    CHECK(st.changes > 0);
+    REQUIRE(st.spans.size() == 1);
+    CHECK(st.spans[0].state == SpanState::Changed);
+    // the stale span stops playing the old render (live input there); the rest still plays processed
+    const IntervalSet playable = e.playableSpans();
+    // (only the sung parts changed: the silences around and between the vowels are the same audio)
+    CHECK_FALSE(playable.overlaps(c0 + sec(0.12), c0 + sec(0.48)));
+    CHECK_FALSE(playable.overlaps(c0 + sec(0.62), c0 + sec(0.98)));
+    CHECK(playable.contains(0, c0 - 1024));
+    // and it was re-captured on that pass
+    const CaptureFile after = readCapture(e.captureDir() / CaptureStore::kFileName);
+    int64_t diffs = 0;
+    for (int64_t f = c0 + 512; f < std::min<int64_t>(c1, c0 + static_cast<int64_t>(alt->frames())) - 512; ++f)
+        diffs += bitEqual(after.at(0, f), alt->data[0][static_cast<size_t>(f - c0)]) ? 0 : 1;
+    CHECK(diffs == 0);
+
+    // re-analysis: the span plays processed audio again; the edit there is kept (rebinding rules)
+    e.requestReanalysis();
+    REQUIRE(e.waitUntilSettled(kWait));
+    CHECK(e.status().spans[0].state == SpanState::Ready);
+    CHECK(e.core().sourceStatus(CaptureEngine::kSourceId).loads > loads);
+    CHECK(e.core().editSnapshot(CaptureEngine::kModId).noteEdits.size() == 1);
+}
+
+TEST_CASE("capture_playback_aligned_and_bit_identical_to_render: RenderCache over captured spans, live elsewhere", "[capture]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    CaptureEngine e(testConfig(dir.path));
+    e.prepare(kSr, 512, 1);
+    const int64_t len = static_cast<int64_t>(tl.frames());
+
+    // capture only part of the track
+    const int64_t cap0 = sec(0.15), cap1 = sec(1.75);
+    play(e, tl, cap0, cap1, 512);
+    REQUIRE(e.waitUntilSettled(kWait));
+    const auto notes = e.core().notesFor(CaptureEngine::kModId);
+    REQUIRE(notes.size() >= 2);
+    REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(notes[0].range, 200.0f)) != 0);
+    REQUIRE(e.core().waitForRender(*e.handle(), 0, len, kWait));
+    REQUIRE(e.playableSpans().intervals() == std::vector<IntervalSet::Interval>{{cap0, cap1}});
+
+    // play the whole track with an odd block size, then a locate into the middle of a block grid
+    for (int block : {333, 512})
+    {
+        const Planar out = play(e, tl, 0, len, block);
+        int64_t bad = 0, processedDiffers = 0;
+        for (int64_t p = 0; p < len; ++p)
+        {
+            const float got = out[0][static_cast<size_t>(p)];
+            const bool captured = p >= cap0 && p < cap1;
+            const float want = captured ? renderedAt(e, 0, p) : inputAt(tl, 0, p);
+            bad += bitEqual(got, want) ? 0 : 1;
+            if (captured && p >= notes[0].range.start && p < notes[0].range.end)
+                processedDiffers += std::fabs(got - inputAt(tl, 0, p)) > 1.0e-4f ? 1 : 0;
+        }
+        INFO("block " << block);
+        CHECK(bad == 0);
+        CHECK(processedDiffers > 1000); // the edit is audible: the output is the render, not the input
+    }
+    const int64_t at = notes[0].range.start + 77;
+    const Planar jump = play(e, tl, at, at + 1000, 1000);
+    int64_t bad = 0;
+    for (int64_t i = 0; i < 1000; ++i)
+        bad += bitEqual(jump[0][static_cast<size_t>(i)], renderedAt(e, 0, at + i)) ? 0 : 1;
+    CHECK(bad == 0);
+
+    // A/B: the original is the live input; stopped transport: pass-through
+    e.core().setAuditionOriginal(true);
+    const Planar ab = play(e, tl, cap0, cap0 + 4096, 512);
+    e.core().setAuditionOriginal(false);
+    for (int64_t i = 0; i < 4096; ++i)
+        REQUIRE(bitEqual(ab[0][static_cast<size_t>(i)], inputAt(tl, 0, cap0 + i)));
+    std::vector<float> stopped(512, 0.25f);
+    float* io[1] = {stopped.data()};
+    e.process(io, 1, 512, CaptureTransport{false, true, notes[0].range.start}, true);
+    CHECK(std::all_of(stopped.begin(), stopped.end(), [](float v) { return v == 0.25f; }));
+}
+
+TEST_CASE("capture_persistence_roundtrip: edits + capture refs restored; a missing file keeps the edits", "[capture]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    const int64_t len = static_cast<int64_t>(tl.frames());
+    std::vector<uint8_t> state;
+    std::array<uint8_t, 16> key{};
+    std::vector<IntervalSet::Interval> spans;
+    SampleRange edited{};
+    {
+        CaptureEngine a(testConfig(dir.path));
+        a.prepare(kSr, 512, 1);
+        play(a, tl, sec(0.1), len, 512);
+        REQUIRE(a.waitUntilSettled(kWait));
+        const auto notes = a.core().notesFor(CaptureEngine::kModId);
+        REQUIRE_FALSE(notes.empty());
+        edited = notes[0].range;
+        REQUIRE(a.core().applyEdit(CaptureEngine::kModId, setNote(edited, -100.0f)) != 0);
+        state = a.getState();
+        key = a.sessionKey();
+        spans = spansOf(a);
+    }
+    // the host blob carries references and edits, never audio
+    CHECK(state.size() < 4096);
+    REQUIRE(std::filesystem::exists(dir.path / sessionKeyHex(key) / CaptureStore::kFileName));
+
+    SECTION("reload: processed playback without playing the track again")
+    {
+        CaptureEngine b(testConfig(dir.path));
+        b.prepare(kSr, 512, 1);
+        const RestoreReport rep = b.setState(state.data(), state.size());
+        REQUIRE(rep.applied);
+        CHECK(b.sessionKey() == key);
+        CHECK(spansOf(b) == spans);
+        CHECK_FALSE(b.status().filesMissing);
+        const auto edits = b.core().editSnapshot(CaptureEngine::kModId).noteEdits;
+        REQUIRE(edits.size() == 1);
+        CHECK(edits[0].anchor == edited);
+        REQUIRE(b.waitUntilSettled(kWait));
+        REQUIRE(b.core().waitForRender(*b.handle(), 0, len, kWait));
+        CHECK(b.playableSpans().intervals() == spans);
+        const Planar out = play(b, tl, edited.start, edited.end, 512);
+        int64_t bad = 0;
+        for (int64_t p = edited.start; p < edited.end; ++p)
+            bad += bitEqual(out[0][static_cast<size_t>(p - edited.start)], renderedAt(b, 0, p)) ? 0 : 1;
+        CHECK(bad == 0);
+        // and it saves the same references again
+        CaptureManifest m;
+        REQUIRE(CaptureManifest::decode(b.core().sessionBlob(), m));
+        CHECK(m.coverage.intervals() == spans);
+    }
+
+    SECTION("missing capture file: recovery offer (re-capture on play), edits kept, never a crash")
+    {
+        std::filesystem::remove(dir.path / sessionKeyHex(key) / CaptureStore::kFileName);
+        CaptureEngine c(testConfig(dir.path));
+        c.prepare(kSr, 512, 1);
+        const RestoreReport rep = c.setState(state.data(), state.size());
+        REQUIRE(rep.applied);
+        const CaptureStatus st = c.status();
+        CHECK(st.filesMissing);
+        CHECK_FALSE(st.captured);
+        CHECK(c.core().editSnapshot(CaptureEngine::kModId).noteEdits.size() == 1);
+        // a save meanwhile keeps the references (the user may restore the files)
+        const std::vector<uint8_t> again = c.getState();
+        CaptureEngine probe(testConfig(dir.path / "probe"));
+        REQUIRE(probe.setState(again.data(), again.size()).applied);
+        CHECK(probe.status().filesMissing);
+        CHECK(probe.core().editSnapshot(CaptureEngine::kModId).noteEdits.size() == 1);
+        // playing re-captures; the edits apply again
+        play(c, tl, sec(0.1), len, 512);
+        REQUIRE(c.waitUntilSettled(kWait));
+        CHECK_FALSE(c.status().filesMissing);
+        CHECK(spansOf(c) == spans);
+        CHECK(c.core().editSnapshot(CaptureEngine::kModId).noteEdits.size() == 1);
+    }
+
+    SECTION("a second instance restoring the same state forks the session (never two writers on one file)")
+    {
+        CaptureEngine b(testConfig(dir.path));
+        REQUIRE(b.setState(state.data(), state.size()).applied);
+        CaptureEngine c(testConfig(dir.path));
+        REQUIRE(c.setState(state.data(), state.size()).applied);
+        CHECK(b.sessionKey() == key);
+        CHECK(c.sessionKey() != key);
+        CHECK(c.status().forked);
+        CHECK(spansOf(c) == spans);
+        CHECK(c.core().editSnapshot(CaptureEngine::kModId).noteEdits.size() == 1);
+        REQUIRE(c.waitUntilSettled(kWait));
+    }
+
+    SECTION("a corrupt blob keeps the live session")
+    {
+        CaptureEngine b(testConfig(dir.path));
+        b.prepare(kSr, 512, 1);
+        play(b, tl, sec(0.1), sec(1.0), 512);
+        REQUIRE(b.waitUntilSettled(kWait));
+        std::vector<uint8_t> bad = state;
+        bad[bad.size() / 2] ^= 0x5A;
+        const RestoreReport rep = b.setState(bad.data(), bad.size());
+        CHECK_FALSE(rep.applied);
+        CHECK(spansOf(b) == std::vector<IntervalSet::Interval>{{sec(0.1), sec(1.0)}});
+        REQUIRE(b.waitUntilSettled(kWait));
+    }
+}
+
+TEST_CASE("capture_offline_bounce_waits: an offline block waits for pending analysis and renders", "[capture]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    const int64_t len = static_cast<int64_t>(tl.frames());
+    std::atomic<int> renders{0};
+    auto cfg = testConfig(dir.path);
+    cfg.renderOverride = [&](const RenderJobInputs& in, const RenderRegion& r, AudioBuffer& out) {
+        std::this_thread::sleep_for(150ms); // still pending when the bounce asks
+        const AudioBuffer& a = *in.source->audio;
+        float cents = 0.0f;
+        for (const auto& k : in.pitch.cents)
+            cents = std::max(cents, k.second);
+        const float g = 1.0f + cents / 1000.0f;
+        out.sampleRate = a.sampleRate;
+        out.channels = a.channels;
+        out.data.assign(a.data.size(), {});
+        for (size_t c = 0; c < a.data.size(); ++c)
+        {
+            out.data[c].assign(a.data[c].begin() + r.start, a.data[c].begin() + r.end);
+            for (auto& v : out.data[c])
+                v *= g;
+        }
+        renders.fetch_add(1);
+    };
+
+    std::vector<uint8_t> state;
+    SampleRange edited{};
+    {
+        CaptureEngine a(cfg);
+        a.prepare(kSr, 512, 1);
+        play(a, tl, 0, len, 512);
+        REQUIRE(a.waitUntilSettled(kWait));
+        const auto notes = a.core().notesFor(CaptureEngine::kModId);
+        REQUIRE_FALSE(notes.empty());
+        edited = notes[0].range;
+
+        // an edit, then an immediate offline bounce: it must contain the edit (render still pending)
+        REQUIRE(a.core().applyEdit(CaptureEngine::kModId, setNote(edited, 500.0f)) != 0);
+        REQUIRE(a.core().renderPending(CaptureEngine::kModId));
+        const Planar out = play(a, tl, edited.start, edited.end, 512, false);
+        int64_t notProcessed = 0;
+        for (int64_t p = edited.start + sec(0.02); p < edited.end - sec(0.02); ++p)
+        {
+            const float in = inputAt(tl, 0, p);
+            notProcessed += std::fabs(out[0][static_cast<size_t>(p - edited.start)] - 1.5f * in) <= 1.0e-6f ? 0 : 1;
+        }
+        CHECK(notProcessed == 0);
+        CHECK(a.core().offlineRenderFailures() == 0);
+        state = a.getState();
+    }
+
+    // a reopened project bounced before anything was analysed: the bounce waits for the restored
+    // capture to be read + analysed + rendered instead of passing the unprocessed input through
+    CaptureEngine b(cfg);
+    b.prepare(kSr, 512, 1);
+    REQUIRE(b.setState(state.data(), state.size()).applied);
+    const Planar out = play(b, tl, edited.start, edited.end, 512, false);
+    int64_t notProcessed = 0;
+    for (int64_t p = edited.start + sec(0.02); p < edited.end - sec(0.02); ++p)
+        notProcessed += std::fabs(out[0][static_cast<size_t>(p - edited.start)] - 1.5f * inputAt(tl, 0, p)) <= 1.0e-6f ? 0 : 1;
+    CHECK(notProcessed == 0);
+    CHECK(b.core().offlineRenderFailures() == 0);
+    CHECK(renders.load() > 0);
+}
+
+TEST_CASE("capture_store_and_manifest_basics", "[capture]")
+{
+    IntervalSet s;
+    s.add(10, 20);
+    s.add(30, 40);
+    s.add(20, 30); // touching: merges
+    CHECK(s.intervals() == std::vector<IntervalSet::Interval>{{10, 40}});
+    s.subtract(15, 25);
+    CHECK(s.intervals() == std::vector<IntervalSet::Interval>{{10, 15}, {25, 40}});
+    CHECK(s.contains(26, 40));
+    CHECK_FALSE(s.contains(14, 26));
+    CHECK(s.overlaps(14, 16));
+    CHECK_FALSE(s.overlaps(15, 25));
+    CHECK(s.total() == 20);
+
+    CaptureManifest m;
+    m.sampleRate = 44100.0;
+    m.channels = 2;
+    m.coverage = s;
+    CaptureManifest r;
+    REQUIRE(CaptureManifest::decode(m.encode(), r));
+    CHECK(r.sampleRate == 44100.0);
+    CHECK(r.channels == 2);
+    CHECK(r.coverage == s);
+    auto bytes = m.encode();
+    bytes.pop_back();
+    CHECK_FALSE(CaptureManifest::decode(bytes, r));
+
+    TempDir dir;
+    CaptureStore st;
+    REQUIRE(st.create(dir.path, 48000.0, 2) == CaptureStore::OpenResult::Ok);
+    CaptureStore other;
+    CHECK(other.open(dir.path) == CaptureStore::OpenResult::Locked); // one writer per session
+    std::vector<float> mono(100);
+    for (int i = 0; i < 100; ++i)
+        mono[static_cast<size_t>(i)] = static_cast<float>(i) * 0.01f;
+    const float* in[1] = {mono.data()};
+    REQUIRE(st.write(1000, in, 1, 100)); // mono feeds both channels; frames before 1000 are a hole
+    std::vector<float> l(200), rr(200);
+    float* out[2] = {l.data(), rr.data()};
+    REQUIRE(st.read(950, 200, out, 2));
+    CHECK(l[49] == 0.0f);
+    CHECK(l[50] == 0.0f);
+    CHECK(l[51] == 0.01f);
+    CHECK(rr[149] == mono[99]);
+    CHECK(l[150] == 0.0f); // past the end
+    st.close();
+    CaptureStore again;
+    REQUIRE(again.open(dir.path, 48000.0, 2) == CaptureStore::OpenResult::Ok);
+    CHECK(again.frames() == 1100);
+    again.close();
+    CHECK(again.open(dir.path, 44100.0, 2) == CaptureStore::OpenResult::Invalid);
+    CHECK(again.open(dir.path / "nowhere") == CaptureStore::OpenResult::Missing);
+}

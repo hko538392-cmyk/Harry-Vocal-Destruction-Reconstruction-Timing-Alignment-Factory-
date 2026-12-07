@@ -3,7 +3,10 @@
 
 #include <functional>
 
+#include "FakeHost.h"
 #include "UiTestSupport.h"
+
+#include <CaptureBackend.h>
 
 #include <ui/NoteBlob.h>
 #include <ui/Theme.h>
@@ -47,6 +50,20 @@ void collectButtonTexts(juce::Component& c, juce::StringArray& out)
         out.add(b->getButtonText());
     for (auto* child : c.getChildren())
         collectButtonTexts(*child, out);
+}
+
+/// No-record rule: no Capture / Transfer / Record control anywhere in the tree.
+void checkNoCaptureControls(juce::Component& root)
+{
+    juce::StringArray texts;
+    collectButtonTexts(root, texts);
+    for (const auto& t : texts)
+    {
+        INFO(t);
+        CHECK_FALSE(t.containsIgnoreCase("capture"));
+        CHECK_FALSE(t.containsIgnoreCase("transfer"));
+        CHECK_FALSE(t.containsIgnoreCase("record"));
+    }
 }
 
 int countNonBackground(const juce::Image& img, juce::Colour bg)
@@ -491,4 +508,52 @@ TEST_CASE("workspace_mute_solo_buttons_reach_the_backend", "[workspace]")
     CHECK_FALSE(snap[0].muted);
     CHECK(snap[0].soloed);
     CHECK(ws.tracks()[1]->snap.muted);
+}
+
+TEST_CASE("logic_editor_arms_itself_and_shows_capture_progress_without_any_capture_control", "[workspace][capture]")
+{
+    // HVDA Editor for Logic (non-ARA): the same Workspace over the capture engine. Nothing to press: it says
+    // "Play the track once to load it", the host plays, notes and per-span progress appear.
+    Juce j;
+    hvda::test::TempDir dir;
+    plugin::CaptureEngine::Config cfg;
+    cfg.capturesRoot = dir.path;
+    cfg.confirmSeconds = 0.02;
+    cfg.idleRefreshSeconds = 0.02;
+    plugin::CaptureEngine engine(cfg);
+    engine.prepare(48000.0, 512, 1);
+    CaptureBackend be(engine);
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    ws.refresh();
+    CHECK(ws.tracks().empty());
+    CHECK(ws.statusText().contains("Play the track once to load it"));
+    checkNoCaptureControls(ws);
+
+    // the host plays the track (processBlock with a playing transport); nothing else happens
+    const auto audio = hvda::test::phrase(48000.0);
+    std::vector<float> buf(512);
+    float* io[1] = {buf.data()};
+    const int64_t len = static_cast<int64_t>(audio->frames());
+    for (int64_t pos = 0; pos < len; pos += 512)
+    {
+        const int n = static_cast<int>(std::min<int64_t>(512, len - pos));
+        std::copy(audio->data[0].begin() + pos, audio->data[0].begin() + pos + n, buf.begin());
+        engine.process(io, 1, n, plugin::CaptureTransport{true, true, pos}, true);
+    }
+    engine.process(io, 1, 64, plugin::CaptureTransport{false, true, len}, true);
+
+    const bool arrived = pumpUntil([&] { return !ws.tracks().empty() && ws.tracks()[0]->view != nullptr && settled(ws); }, 120000);
+    REQUIRE(arrived);
+    CHECK(ws.tracks()[0]->view->notes.size() >= 2);
+    REQUIRE(pumpUntil([&] { return ws.statusText().contains("ready"); }, 120000));
+    CHECK(ws.statusText().contains("0:00.0-0:01.1 ready"));
+    CHECK_FALSE(ws.statusText().contains("Play the track"));
+    checkNoCaptureControls(ws);
+
+    // pitch edits reach the capture session's edit list
+    const NoteView note = ws.tracks()[0]->view->notes[0];
+    REQUIRE(ws.setNotePitchOffset(plugin::CaptureEngine::kModId, note.range, 100.0f));
+    CHECK(engine.core().editSnapshot(plugin::CaptureEngine::kModId).noteEdits.size() == 1);
 }
