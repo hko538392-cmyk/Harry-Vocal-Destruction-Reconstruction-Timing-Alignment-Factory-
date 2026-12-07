@@ -367,6 +367,9 @@ void CaptureEngine::prepare(double sampleRate, int maxBlock, int channels)
     scratch_.assign(kMaxChannels, std::vector<float>(static_cast<size_t>(maxBlock_), 0.0f));
     for (int c = 0; c < kMaxChannels; ++c)
         scratchPtrs_[static_cast<size_t>(c)] = scratch_[static_cast<size_t>(c)].data();
+    mask_.assign(static_cast<size_t>(maxBlock_), 0);
+    fadeGain_ = 0.0;
+    fadeNext_ = std::numeric_limits<int64_t>::min();
     {
         std::lock_guard<std::mutex> fl(fifoMu_); // the worker drains the old FIFO under this lock
         fifo_ = std::move(fifo);
@@ -398,6 +401,7 @@ void CaptureEngine::process(float* const* io, int channels, int n, const Capture
         }
         wasPlaying_ = false;
         gapPending_ = true;
+        fadeNext_ = std::numeric_limits<int64_t>::min(); // the next output starts fresh (no fade into it)
         return; // pass-through
     }
     wasPlaying_ = true;
@@ -486,40 +490,54 @@ void CaptureEngine::offlineWaitFor(int64_t a, int64_t b) noexcept
 void CaptureEngine::renderOutput(float* const* io, int ch, int n, int64_t pos, bool realtime) noexcept
 {
     // `pos` is in capture samples (timeline - origin)
+    const bool contiguous = pos == fadeNext_;
+    fadeNext_ = pos + n;
     if (realtime && core_->auditionOriginal())
+    {
+        fadeGain_ = 0.0;
         return; // A/B: the original is the live input
+    }
     if (!realtime)
         offlineWaitFor(pos, pos + n);
     auto mg = map_.acquire();
     if (!mg || !mg->audio || mg->valid.empty())
+    {
+        fadeGain_ = 0.0;
         return;
+    }
     auto rg = handle_->acquire();
     if (!rg || !rg->cache || !rg->analysis || rg->audio.get() != mg->audio.get())
+    {
+        fadeGain_ = 0.0;
         return; // the core's current samples are not the ones the map describes
+    }
     if (realtime && !handle_->audible())
     {
         for (int c = 0; c < ch; ++c)
             std::memset(io[c], 0, static_cast<size_t>(n) * sizeof(float));
+        fadeGain_ = 0.0;
         return;
     }
+    if (n > static_cast<int>(mask_.size()))
+        return; // never: process() splits into maxBlock_ sub-blocks
     const AudioBuffer& src = *mg->audio;
     const int sch = std::clamp(static_cast<int>(src.data.size()), 1, kMaxChannels);
     const auto& v = mg->valid;
-    auto it = std::lower_bound(v.begin(), v.end(), pos, [](const IntervalSet::Interval& x, int64_t p) { return x.second <= p; });
-    const int cch = std::clamp(rg->cache->channels(), 1, kMaxChannels);
-    bool overridden = false;
-    for (; it != v.end() && it->first < pos + n; ++it)
+    const auto first = std::lower_bound(v.begin(), v.end(), pos, [](const IntervalSet::Interval& x, int64_t p) { return x.second <= p; });
+
+    // 1. Which samples play the render: valid AND the live input is still the analysed audio. The live
+    //    input must still be the audio the render was made from: compare it with the analysed capture
+    //    (the change-detection tolerance; O(n), no allocation). Where the track changed, the live input
+    //    plays (never the stale render, offline included) and the worker is told.
+    std::fill(mask_.begin(), mask_.begin() + n, uint8_t{0});
+    bool overridden = false, anyValid = false;
+    for (auto it = first; it != v.end() && it->first < pos + n; ++it)
     {
         const int64_t a = std::max(pos, it->first), b = std::min(pos + n, it->second);
-        if (a >= b)
+        if (a >= b || static_cast<int64_t>(src.frames()) < b || static_cast<int>(src.data.size()) < sch)
             continue;
+        anyValid = true;
         const int m = static_cast<int>(b - a), off = static_cast<int>(a - pos);
-
-        // The live input must still be the audio the render was made from: compare it with the analysed
-        // capture (the change-detection tolerance; O(n), no allocation). Where the track changed, the
-        // live input plays (never the stale render, offline included) and the worker is told.
-        if (static_cast<int64_t>(src.frames()) < b || static_cast<int>(src.data.size()) < sch)
-            continue;
         double diff2 = 0.0, ref2 = 0.0;
         for (int c = 0; c < sch; ++c)
         {
@@ -533,35 +551,89 @@ void CaptureEngine::renderOutput(float* const* io, int ch, int n, int64_t pos, b
             }
         }
         if (differs(diff2, ref2, static_cast<double>(m) * sch, cfg_.toleranceAbs, cfg_.toleranceRel))
-        {
             overridden = true;
-            continue; // the live input stays in io
-        }
-
-        rg->cache->read(a, scratchPtrs_.data(), cch, m);
-        for (int oc = 0; oc < ch; ++oc)
-        {
-            float* d = io[oc] + off;
-            if (cch == ch)
-                std::memcpy(d, scratchPtrs_[static_cast<size_t>(oc)], static_cast<size_t>(m) * sizeof(float));
-            else if (cch == 1)
-                std::memcpy(d, scratchPtrs_[0], static_cast<size_t>(m) * sizeof(float));
-            else if (ch == 1)
-                for (int i = 0; i < m; ++i)
-                {
-                    float s = 0.0f;
-                    for (int c = 0; c < cch; ++c)
-                        s += scratchPtrs_[static_cast<size_t>(c)][i];
-                    d[i] = s / static_cast<float>(cch);
-                }
-            else if (oc < cch)
-                std::memcpy(d, scratchPtrs_[static_cast<size_t>(oc)], static_cast<size_t>(m) * sizeof(float));
-            else
-                std::memset(d, 0, static_cast<size_t>(m) * sizeof(float));
-        }
+        else
+            std::fill(mask_.begin() + off, mask_.begin() + off + m, uint8_t{1});
     }
     if (overridden)
         liveOverrides_.fetch_add(1, std::memory_order_relaxed);
+    if (!anyValid && fadeGain_ == 0.0)
+        return; // nothing to play or fade: the live input
+
+    // 2. The render of the whole block (zero where the cache has none).
+    const int cch = std::clamp(rg->cache->channels(), 1, kMaxChannels);
+    rg->cache->read(pos, scratchPtrs_.data(), cch, n);
+    const auto renderOut = [&](int oc, int i) noexcept -> float {
+        // the render mapped to the output channels (as before: average for a mono output, silence for
+        // output channels the render does not have)
+        if (cch == ch)
+            return scratchPtrs_[static_cast<size_t>(oc)][i];
+        if (cch == 1)
+            return scratchPtrs_[0][i];
+        if (ch == 1)
+        {
+            float s = 0.0f;
+            for (int c = 0; c < cch; ++c)
+                s += scratchPtrs_[static_cast<size_t>(c)][i];
+            return s / static_cast<float>(cch);
+        }
+        return oc < cch ? scratchPtrs_[static_cast<size_t>(oc)][i] : 0.0f;
+    };
+
+    // 3. Fade law for this block: blend of equal-power (uncorrelated) and linear (correlated).
+    double ll = 0.0, rr = 0.0, lr = 0.0;
+    for (int oc = 0; oc < ch; ++oc)
+        for (int i = 0; i < n; ++i)
+        {
+            const double l = io[oc][i], r = renderOut(oc, i);
+            ll += l * l;
+            rr += r * r;
+            lr += l * r;
+        }
+    const double rho = (ll > 1.0e-12 && rr > 1.0e-12) ? std::clamp(lr / std::sqrt(ll * rr), 0.0, 1.0) : 0.0;
+    const double rate = hostRate_.load();
+    const double fadeFrames = std::max(1.0, cfg_.crossfadeSeconds * (rate > 0 ? rate : 48000.0));
+    const double step = 1.0 / fadeFrames;
+    constexpr double kHalfPi = 1.5707963267948966;
+
+    // 4. Mix. The render weight g moves toward the target by `step` per sample; before a playable span
+    //    ends it is capped so it reaches 0 exactly at the end (the render does not exist past it); where
+    //    no render exists it is 0. A non-contiguous block starts at its target (a locate: no fade).
+    auto it = first;
+    for (int i = 0; i < n; ++i)
+    {
+        const int64_t p = pos + i;
+        while (it != v.end() && it->second <= p)
+            ++it;
+        const bool avail = it != v.end() && it->first <= p;
+        const double cap = avail ? std::min(1.0, static_cast<double>(it->second - p) / fadeFrames) : 0.0;
+        const double target = std::min(mask_[static_cast<size_t>(i)] ? 1.0 : 0.0, cap);
+        double g = fadeGain_;
+        if (i == 0 && !contiguous)
+            g = target;
+        else if (g < target)
+            g = std::min(target, g + step);
+        else if (g > target)
+            g = std::max(target, g - step);
+        g = std::min(g, cap);
+        fadeGain_ = g;
+        if (g <= 0.0)
+            continue; // the live input
+        if (g >= 1.0)
+        {
+            for (int oc = 0; oc < ch; ++oc)
+                io[oc][i] = renderOut(oc, i);
+            continue;
+        }
+        const double wr = rho * g + (1.0 - rho) * std::sin(g * kHalfPi);
+        const double wl = rho * (1.0 - g) + (1.0 - rho) * std::cos(g * kHalfPi);
+        for (int oc = 0; oc < ch; ++oc)
+        {
+            const float l = io[oc][i], r = renderOut(oc, i);
+            if (l != r) // a bit-identical sample passes as is
+                io[oc][i] = static_cast<float>(wl * l + wr * r);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -608,6 +680,16 @@ void CaptureEngine::workerLoop()
                     const CaptureFifo::Header* h = fifo_->front(planes);
                     if (h == nullptr)
                         break;
+                    if (loading_.load())
+                    {
+                        // A restore is pending / running (setState sets loading_ under fifoMu_, so this
+                        // check cannot race it): its file must not be written. Drop the block and break
+                        // the run; the next pass re-captures anything missing.
+                        run_ = Run{};
+                        fifo_->pop();
+                        any = true;
+                        continue;
+                    }
                     try
                     {
                         handleSlot(h->pos, h->n, h->ch, h->rate, h->gap, h->stop, planes.data());
@@ -680,6 +762,8 @@ void CaptureEngine::handleSlot(int64_t pos, int n, int ch, double rate, bool gap
 void CaptureEngine::commit(int64_t absPos, int n, const float* const* data, int ch, double rate)
 {
     std::lock_guard<CheckedMutex> lk(mu_);
+    if (load_ || loading_.load())
+        return; // never write (or create, i.e. truncate) a file a pending restore refers to
     if (storeRateLocked_ != 0.0 && storeRateLocked_ != rate)
         return; // the capture belongs to another rate (status: rateMismatch)
     const auto maxFrames = static_cast<int64_t>(cfg_.maxTimelineSeconds * rate);
@@ -1175,7 +1259,15 @@ void CaptureEngine::runLoad()
             for (const auto& [k, h] : man.fingerprints)
             {
                 if (stopping_.load())
+                {
+                    st.close();
+                    if (forked)
+                    {
+                        std::error_code ec;
+                        std::filesystem::remove_all(dir, ec); // shutting down mid-load: no orphan fork
+                    }
                     return;
+                }
                 if (fingerprintOf(st, man.coverage.intersect(k * C, (k + 1) * C), scratch) != h)
                     cov.subtract(k * C, (k + 1) * C);
             }
@@ -1191,7 +1283,16 @@ void CaptureEngine::runLoad()
     {
         std::lock_guard<CheckedMutex> lk(mu_);
         if (!load_ || load_->epoch != job->epoch)
-            return; // superseded by another restore (st closes here)
+        {
+            // superseded by another restore: close, and remove a fork made for it (never an orphan)
+            st.close();
+            if (forked)
+            {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+            return;
+        }
         load_.reset();
         store_.swap(st);
         if (forked)
