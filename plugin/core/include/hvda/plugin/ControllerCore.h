@@ -334,7 +334,8 @@ private:
         std::atomic<float> progress{0.0f};
         std::atomic<bool> readable{false}; ///< cleared before a withdrawal waits on readerMu: no new read starts
         AnalysisState state = AnalysisState::WaitingForAccess;
-        bool hasReader = false, queued = false, running = false, requeue = false, destroyed = false;
+        bool hasReader = false, queued = false, running = false, requeue = false;
+        std::atomic<bool> destroyed{false}; ///< written under mu_; read lock-free by a running job's cancel check
         std::shared_ptr<const AudioBuffer> audio;
         std::shared_ptr<const AnalysedSource> analysis;
         std::optional<ContentHash> hash, expectedHash;

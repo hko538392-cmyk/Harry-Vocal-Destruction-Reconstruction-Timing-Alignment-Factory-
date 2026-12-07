@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,7 +27,8 @@
 // setup; every pass merges into the store, so playing another section adds to it.
 //
 // The whole capture is ONE ControllerCore source (kSourceId, one modification kModId) whose sample t is
-// timeline sample t (identity time map, origin 0). Edits are therefore anchored in timeline samples, so a
+// timeline sample origin + t (identity time map; the origin is 0 unless the project starts far into the
+// timeline, see Config::maxTimelineSeconds). Edits are therefore anchored in timeline samples, so a
 // growing capture never moves them, and re-analysis rebinds them by the existing rules.
 //
 // Data flow.
@@ -35,7 +37,10 @@
 //                  timeline spans that are captured AND analysed in the core's current copy, overwrites
 //                  the output with the RenderCache (processed audio; unedited spans are the captured
 //                  samples). Elsewhere the live input passes through. Latency 0: the output comes from the
-//                  timeline, not from the input.
+//                  timeline, not from the input. Before it does, it compares the block's live input
+//                  with the analysed capture (same tolerance as change detection, O(n), no allocation):
+//                  where they differ the live input plays (the track changed; never a stale render, not
+//                  even in an offline bounce) and the worker is told.
 //   capture worker drains the FIFO and confirms runs (a run is committed only once it has played
 //                  contiguously for confirmSeconds, so scrubs and stutters never reach the store), writes
 //                  the store, compares already-captured spans with the live input (change detection) and
@@ -114,7 +119,7 @@ enum class SpanState
 
 struct CaptureSpan
 {
-    int64_t start = 0, end = 0; ///< timeline samples
+    int64_t start = 0, end = 0; ///< capture samples (timeline sample = capture sample + timelineOrigin)
     SpanState state = SpanState::Captured;
 };
 
@@ -131,15 +136,32 @@ struct CaptureStatus
     float progress = 0.0f;
     uint64_t droppedBlocks = 0; ///< realtime blocks lost to a full FIFO (captured on a later pass)
     uint64_t changes = 0;       ///< blocks whose live input differed from the capture
+    uint64_t liveOverrides = 0; ///< played blocks where the live input differed from the analysed capture
+                                ///< (the live input played there instead of the stale render)
+    bool loading = false;       ///< a restored capture is being opened / verified (off the calling thread)
+    int64_t timelineOrigin = 0; ///< timeline sample of capture sample 0 (see Config::maxTimelineSeconds)
+    bool outOfRange = false;    ///< the latest playback lies (partly) outside the capture window
+    int64_t outOfRangeAt = 0;   ///< timeline sample of that playback
+    int64_t windowFrames = 0;   ///< capture window length (frames from timelineOrigin)
     std::string captureDir;
 };
 
 /// Persisted capture references (carried in the ControllerCore session blob). Never audio.
+///
+/// Version 2 adds the timeline origin and a content fingerprint per fixed-size chunk of the capture
+/// (the hash of the file's frames inside coverage ∩ chunk). A session key can be shared by several
+/// projects (Logic Project Alternatives, Save As, a duplicated project folder), and each of them may
+/// rewrite the one capture file; on restore every chunk is re-hashed and a chunk whose fingerprint no
+/// longer matches is treated as missing (re-captured on the next pass, edits kept). Version 1
+/// manifests still decode (origin 0, no fingerprints: trusted as before).
 struct CaptureManifest
 {
     double sampleRate = 0.0;
     int channels = 0;
     IntervalSet coverage;
+    int64_t origin = 0;       ///< timeline sample of capture sample 0
+    int64_t chunkFrames = 0;  ///< fingerprint chunk size (0: no fingerprints)
+    std::vector<std::pair<int64_t, uint64_t>> fingerprints; ///< (chunk index, hash), sorted by index
     std::vector<uint8_t> encode() const;
     static bool decode(const std::vector<uint8_t>& bytes, CaptureManifest& out);
 };
@@ -162,7 +184,22 @@ public:
         double refreshSeconds = 4.0;      ///< re-analyse after this much newly captured audio (or 1/8 of the capture)
         double idleRefreshSeconds = 0.25; ///< ... or once capture has been idle this long
         double fifoSeconds = 8.0;
-        double maxTimelineSeconds = 20.0 * 60.0; ///< nothing past this is captured (memory bound)
+        /// The capture window: maxTimelineSeconds from the timeline origin; nothing outside it is captured
+        /// (disk / analysis bound) and the status reports it (CaptureStatus::outOfRange). The origin is 0
+        /// unless the first captured playback starts past half the window (a project that starts at a
+        /// large SMPTE offset): then it is a quarter window before that playback, in whole seconds.
+        double maxTimelineSeconds = 20.0 * 60.0;
+        /// False-recapture guard (stateful plug-ins before HVDA: a reverb / delay tail or a compressor's
+        /// gain state differs right after a locate). Differences in the first changeGraceSeconds of every
+        /// non-contiguous run (a start, locate, loop lap or FIFO gap) are ignored, and a difference only
+        /// re-captures once it has persisted across consecutive blocks totalling changePersistSeconds;
+        /// a matching block (or a discontinuity) discards a shorter difference. The audio thread never
+        /// waits for this rule: it plays the live input wherever the live input differs from the
+        /// analysed capture (never a stale render).
+        double changeGraceSeconds = 0.5;
+        double changePersistSeconds = 0.2;
+        int64_t fingerprintChunkFrames = int64_t{1} << 18; ///< manifest fingerprint granularity (~5.5 s at 48 kHz)
+        std::chrono::milliseconds loadDelayForTest{0};      ///< tests: the worker waits this long before a load
         /// Change detection: a block of live input differs from the capture when the RMS of the difference
         /// exceeds max(toleranceAbs, toleranceRel * RMS of the capture). Float noise stays far below.
         float toleranceAbs = 1.0e-4f; ///< -80 dBFS
@@ -198,7 +235,8 @@ public:
     // ---- message thread ----
     void tick();
     /// Hands everything captured but not yet analysed (new or changed) to the core now, without waiting
-    /// for refreshSeconds / the idle delay.
+    /// for refreshSeconds / the idle delay. Covers what the worker has committed when it sees the request
+    /// (a request with nothing pending is dropped, never deferred).
     void requestReanalysis() { forceRefresh_.store(true); }
     CaptureStatus status() const;
     /// Any thread, wait-free: moves whenever the capture or the core changed (editor polling).
@@ -209,6 +247,10 @@ public:
     /// Tests: waits until the FIFO is drained, no refresh is due, and the core has read + analysed
     /// everything captured (every captured span is playable). False on timeout.
     bool waitUntilSettled(std::chrono::milliseconds timeout);
+    /// Wait-free: a restored capture is still being opened / verified by the worker.
+    bool loading() const noexcept { return loading_.load(); }
+    /// Waits until a restore's capture load finished. False on timeout.
+    bool waitUntilLoaded(std::chrono::milliseconds timeout);
     /// Tests: waits until every block handed to process() so far has been compared / written.
     bool waitUntilCaptured(std::chrono::milliseconds timeout);
     /// Tests: the spans the audio thread currently plays processed audio for.
@@ -238,11 +280,14 @@ private:
     void workerLoop();
     void handleSlot(int64_t pos, int n, int ch, double rate, bool gap, bool stop, const float* const* data);
     void commit(int64_t pos, int n, const float* const* data, int ch, double rate);
+    void markChangedLocked(int64_t x0, int64_t x1, const float* const* in, int ch);
+    void markDirtyLocked(int64_t x0, int64_t x1);
+    void runLoad();
     void maybeRefresh();
     void syncMapFromCore();
     // any non-audio thread, mu_ held
     void publishMapLocked();
-    std::vector<uint8_t> manifestLocked() const;
+    std::vector<uint8_t> manifestLocked();
     // core analysis worker
     bool readForCore(int64_t start, int64_t n, float* const* out, int channels);
     // audio thread
@@ -265,6 +310,8 @@ private:
     std::array<float*, kMaxChannels> scratchPtrs_{};
     std::atomic<double> storeRate_{0.0}; ///< 0 until the first capture / a restore
     std::atomic<uint64_t> dropped_{0};
+    std::atomic<uint64_t> liveOverrides_{0};
+    std::atomic<int64_t> origin_{0}; ///< timeline sample of capture sample 0
     RtSlot<PlaybackMap> map_;
 
     // ---- engine state (worker / message / core reader threads), guarded by mu_ ----
@@ -290,6 +337,21 @@ private:
     uint64_t changes_ = 0;
     std::chrono::steady_clock::time_point lastCommit_{};
     std::vector<std::vector<float>> cmpScratch_;
+    bool originSet_ = false;
+    bool outOfRange_ = false;
+    int64_t outOfRangeAt_ = 0;
+    int64_t chunkFrames_ = 0;                ///< fingerprint chunk of the current capture
+    std::vector<std::pair<int64_t, uint64_t>> fp_; ///< chunk fingerprints (sorted by chunk)
+    IntervalSet dirtyChunks_;                ///< chunk indices written since their fingerprint was taken
+    struct LoadJob
+    {
+        uint64_t epoch = 0;
+        CaptureManifest man;
+        std::filesystem::path dir;
+    };
+    std::optional<LoadJob> load_; ///< a restore waiting for the worker
+    uint64_t loadEpoch_ = 0;
+    uint64_t seenOverrides_ = 0; ///< worker only
 
     // ---- worker-only state (setState() touches it with fifoMu_ held) ----
     struct Run
@@ -299,12 +361,20 @@ private:
         int ch = 0;
         double rate = 0.0;
         std::vector<std::vector<float>> held;
+        struct Change ///< a difference not yet persistent enough to re-capture (changePersistSeconds)
+        {
+            bool active = false, confirmed = false;
+            int64_t start = 0, end = 0; ///< capture samples
+            int ch = 0;
+            std::vector<std::vector<float>> held;
+        } change;
     } run_;
 
     std::atomic<bool> coreChanged_{true};
     std::atomic<bool> stopping_{false};
     std::atomic<bool> forceRefresh_{false};
     std::atomic<bool> pauseReq_{false}, pauseAck_{false};
+    std::atomic<bool> loading_{false};
     std::atomic<uint64_t> generation_{1};
     std::thread worker_;
 };

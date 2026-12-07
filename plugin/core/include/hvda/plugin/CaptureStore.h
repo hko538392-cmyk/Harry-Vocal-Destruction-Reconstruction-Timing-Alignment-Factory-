@@ -73,6 +73,16 @@ public:
     /// Opens an existing capture; its format must match when expected values are > 0.
     OpenResult open(const std::filesystem::path& dir, double expectedRate = 0.0, int expectedChannels = 0);
     void close();
+    /// Exchanges two stores (open files and locks included).
+    void swap(CaptureStore& o) noexcept
+    {
+        std::swap(fd_, o.fd_);
+        std::swap(rate_, o.rate_);
+        std::swap(channels_, o.channels_);
+        std::swap(frames_, o.frames_);
+        path_.swap(o.path_);
+        io_.swap(o.io_);
+    }
 
     bool isOpen() const noexcept { return fd_ >= 0; }
     double sampleRate() const noexcept { return rate_; }
