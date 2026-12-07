@@ -14,8 +14,9 @@
 namespace hvda::ui
 {
 /// The status line of the capture plug-in: "Play the track once to load it" until the first capture,
-/// then per-span progress ("0:00.5-0:42.0 ready  ·  0:51.2-1:10.4 analysing 43%"), plus missing-file,
-/// sample-rate, write-failure and dropped-audio notices. No action is ever asked of the user beyond
+/// then per-span progress ("0:00.5-0:42.0 ready  ·  0:51.2-1:10.4 analysing 43%", timeline positions),
+/// plus loading, missing-file, outside-the-capture-range, sample-rate, write-failure and dropped-audio
+/// notices. No action is ever asked of the user beyond
 /// playing the track (No-record rule, amended for this plug-in).
 juce::String captureStatusLine(const plugin::CaptureStatus& st, bool recoveryAvailable, uint64_t offlineFailures);
 /// "m:ss.s" of a timeline sample position.

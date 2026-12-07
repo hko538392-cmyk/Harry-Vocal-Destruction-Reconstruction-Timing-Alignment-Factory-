@@ -8,11 +8,16 @@
 #include <cstring>
 #include <random>
 
+#include <sys/clonefile.h>
+
 namespace hvda::plugin
 {
 // ---------------------------------------------------------------------------------------------
-// FIFO: single producer (audio thread), single consumer (capture worker). Preallocated; push / pop
-// are a few atomic loads / stores and memcpy.
+// FIFO: single producer (audio thread), single consumer (capture worker). Preallocated and sized in
+// FRAMES (not blocks): hosts prepare with a large maximum block but often process in 32-128-frame slices,
+// so a ring of maxBlock-sized slots would hold a fraction of the intended time. Audio goes into a planar
+// frame ring; each block is a small header pointing into it. push / pop are a few atomic loads / stores
+// and memcpy; a block never wraps (the tail of the ring is skipped instead).
 
 class CaptureFifo
 {
@@ -25,58 +30,80 @@ public:
         double rate = 0.0;
         bool gap = false;  ///< blocks before this one were lost (FIFO full): never contiguous
         bool stop = false; ///< transport stopped (n == 0)
+        size_t offset = 0;      ///< frame offset of the block in the ring
+        uint64_t dataEnd = 0;   ///< producer frame counter after this block (released on pop)
     };
 
-    CaptureFifo(int slots, int maxFrames, int channels)
-        : slots_(std::max(2, slots)), maxFrames_(std::max(1, maxFrames)), channels_(std::clamp(channels, 1, CaptureEngine::kMaxChannels)),
-          hdr_(static_cast<size_t>(slots_)),
-          data_(static_cast<size_t>(slots_) * static_cast<size_t>(maxFrames_) * static_cast<size_t>(channels_), 0.0f)
+    /// `frames` of audio per channel; `headers` blocks in flight at most.
+    CaptureFifo(size_t frames, size_t headers, int maxBlock, int channels)
+        : frames_(std::max<size_t>(frames, static_cast<size_t>(std::max(1, maxBlock)) * 2)), headers_(std::max<size_t>(headers, 4)),
+          channels_(std::clamp(channels, 1, CaptureEngine::kMaxChannels)), hdr_(headers_),
+          data_(frames_ * static_cast<size_t>(channels_), 0.0f)
     {
     }
 
     int channels() const noexcept { return channels_; }
-    int maxFrames() const noexcept { return maxFrames_; }
+    size_t frames() const noexcept { return frames_; }
 
     bool push(const Header& h, const float* const* in) noexcept
     {
-        const uint64_t w = w_.load(std::memory_order_relaxed);
-        if (w - r_.load(std::memory_order_acquire) >= static_cast<uint64_t>(slots_))
+        const uint64_t wh = wh_.load(std::memory_order_relaxed);
+        if (wh - rh_.load(std::memory_order_acquire) >= headers_)
             return false;
-        const size_t i = static_cast<size_t>(w % static_cast<uint64_t>(slots_));
-        Header& d = hdr_[i];
+        const size_t n = static_cast<size_t>(std::max(0, h.n));
+        if (n > frames_ / 2)
+            return false;
+        uint64_t w = wd_;
+        size_t off = static_cast<size_t>(w % frames_);
+        if (off + n > frames_)
+        {
+            w += frames_ - off; // skip the tail: blocks stay contiguous for the consumer
+            off = 0;
+        }
+        if (w + n - rd_.load(std::memory_order_acquire) > frames_)
+            return false;
+        Header& d = hdr_[static_cast<size_t>(wh % headers_)];
         d = h;
         d.ch = std::min(h.ch, channels_);
-        d.n = std::min(h.n, maxFrames_);
-        for (int c = 0; c < d.ch && d.n > 0; ++c)
-            std::memcpy(plane(i, c), in[c], static_cast<size_t>(d.n) * sizeof(float));
-        w_.store(w + 1, std::memory_order_release);
+        d.n = static_cast<int>(n);
+        d.offset = off;
+        d.dataEnd = w + n;
+        for (int c = 0; c < d.ch && n > 0; ++c)
+            std::memcpy(plane(c) + off, in[c], n * sizeof(float));
+        wd_ = w + n;
+        wh_.store(wh + 1, std::memory_order_release);
         return true;
     }
 
-    /// Consumer: the oldest slot (valid until pop()), or null.
+    /// Consumer: the oldest block (valid until pop()), or null.
     const Header* front(std::array<const float*, CaptureEngine::kMaxChannels>& planes) noexcept
     {
-        const uint64_t r = r_.load(std::memory_order_relaxed);
-        if (r == w_.load(std::memory_order_acquire))
+        const uint64_t rh = rh_.load(std::memory_order_relaxed);
+        if (rh == wh_.load(std::memory_order_acquire))
             return nullptr;
-        const size_t i = static_cast<size_t>(r % static_cast<uint64_t>(slots_));
+        const Header& h = hdr_[static_cast<size_t>(rh % headers_)];
         for (int c = 0; c < channels_; ++c)
-            planes[static_cast<size_t>(c)] = plane(i, c);
-        return &hdr_[i];
+            planes[static_cast<size_t>(c)] = plane(c) + h.offset;
+        return &h;
     }
-    void pop() noexcept { r_.store(r_.load(std::memory_order_relaxed) + 1, std::memory_order_release); }
-    bool empty() const noexcept { return r_.load() == w_.load(); }
+    void pop() noexcept
+    {
+        const uint64_t rh = rh_.load(std::memory_order_relaxed);
+        rd_.store(hdr_[static_cast<size_t>(rh % headers_)].dataEnd, std::memory_order_release);
+        rh_.store(rh + 1, std::memory_order_release);
+    }
+    bool empty() const noexcept { return rh_.load() == wh_.load(); }
 
 private:
-    float* plane(size_t slot, int c) noexcept
-    {
-        return data_.data() + (slot * static_cast<size_t>(channels_) + static_cast<size_t>(c)) * static_cast<size_t>(maxFrames_);
-    }
+    float* plane(int c) noexcept { return data_.data() + static_cast<size_t>(c) * frames_; }
 
-    const int slots_, maxFrames_, channels_;
+    const size_t frames_, headers_;
+    const int channels_;
     std::vector<Header> hdr_;
     std::vector<float> data_;
-    std::atomic<uint64_t> w_{0}, r_{0};
+    uint64_t wd_ = 0;                  ///< producer only
+    std::atomic<uint64_t> rd_{0};      ///< frames released by the consumer
+    std::atomic<uint64_t> wh_{0}, rh_{0};
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -96,7 +123,7 @@ uint64_t get64(const uint8_t* p)
         x |= static_cast<uint64_t>(p[i]) << (8 * i);
     return x;
 }
-constexpr uint32_t kManifestVersion = 1;
+constexpr uint32_t kManifestVersion = 2;
 
 std::array<uint8_t, 16> randomKey()
 {
@@ -140,6 +167,15 @@ std::vector<uint8_t> CaptureManifest::encode() const
         put64(v, static_cast<uint64_t>(a));
         put64(v, static_cast<uint64_t>(b));
     }
+    // v2
+    put64(v, static_cast<uint64_t>(origin));
+    put64(v, static_cast<uint64_t>(chunkFrames));
+    put64(v, fingerprints.size());
+    for (const auto& [k, h] : fingerprints)
+    {
+        put64(v, static_cast<uint64_t>(k));
+        put64(v, h);
+    }
     return v;
 }
 
@@ -148,14 +184,18 @@ bool CaptureManifest::decode(const std::vector<uint8_t>& bytes, CaptureManifest&
     if (bytes.size() < 36 || std::memcmp(bytes.data(), "HVLG", 4) != 0)
         return false;
     const uint8_t* p = bytes.data() + 4;
-    if (get64(p) != kManifestVersion)
+    const uint64_t version = get64(p);
+    if (version != 1 && version != kManifestVersion)
         return false;
     CaptureManifest m;
     const uint64_t rb = get64(p + 8);
     std::memcpy(&m.sampleRate, &rb, sizeof rb);
     m.channels = static_cast<int>(get64(p + 16));
     const uint64_t count = get64(p + 24);
-    if (count > (bytes.size() - 36) / 16 || bytes.size() != 36 + count * 16)
+    if (count > (bytes.size() - 36) / 16)
+        return false;
+    size_t at = 36 + count * 16;
+    if (version == 1 ? bytes.size() != at : bytes.size() < at + 24)
         return false;
     if (!(m.sampleRate > 0 && m.sampleRate < 1.0e7) || m.channels < 1 || m.channels > CaptureStore::kMaxChannels)
         return false;
@@ -166,9 +206,100 @@ bool CaptureManifest::decode(const std::vector<uint8_t>& bytes, CaptureManifest&
             return false;
         m.coverage.add(a, b);
     }
+    if (version >= 2)
+    {
+        m.origin = static_cast<int64_t>(get64(bytes.data() + at));
+        m.chunkFrames = static_cast<int64_t>(get64(bytes.data() + at + 8));
+        const uint64_t fpCount = get64(bytes.data() + at + 16);
+        at += 24;
+        if (m.origin < 0 || m.chunkFrames < 0 || fpCount > (bytes.size() - at) / 16 || bytes.size() != at + fpCount * 16)
+            return false;
+        if (fpCount > 0 && m.chunkFrames <= 0)
+            return false;
+        int64_t prev = -1;
+        for (uint64_t i = 0; i < fpCount; ++i)
+        {
+            const auto k = static_cast<int64_t>(get64(bytes.data() + at + i * 16));
+            if (k <= prev)
+                return false;
+            prev = k;
+            m.fingerprints.emplace_back(k, get64(bytes.data() + at + i * 16 + 8));
+        }
+    }
     out = std::move(m);
     return true;
 }
+
+namespace
+{
+/// Content fingerprint of the store's frames inside `span` (64-bit FNV-1a over the float bit patterns of
+/// every channel, plus the span bounds). Changes whenever any captured sample in the span changes.
+uint64_t fingerprintOf(CaptureStore& st, const IntervalSet& span, std::vector<std::vector<float>>& scratch)
+{
+    constexpr uint64_t kPrime = 0x100000001b3ull;
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto mix = [&](uint64_t x) {
+        h ^= x;
+        h *= kPrime;
+    };
+    const int ch = std::max(1, st.channels());
+    constexpr int64_t kPiece = 16384;
+    scratch.resize(static_cast<size_t>(ch));
+    std::array<float*, CaptureStore::kMaxChannels> p{};
+    for (int c = 0; c < ch; ++c)
+    {
+        scratch[static_cast<size_t>(c)].resize(static_cast<size_t>(kPiece));
+        p[static_cast<size_t>(c)] = scratch[static_cast<size_t>(c)].data();
+    }
+    for (const auto& [a, b] : span.intervals())
+    {
+        mix(static_cast<uint64_t>(a));
+        mix(static_cast<uint64_t>(b));
+        for (int64_t x = a; x < b; x += kPiece)
+        {
+            const int64_t m = std::min(kPiece, b - x);
+            if (!st.read(x, m, p.data(), ch))
+                return 0; // unreadable: never matches a real fingerprint
+            for (int c = 0; c < ch; ++c)
+                for (int64_t i = 0; i < m; ++i)
+                {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &p[static_cast<size_t>(c)][i], sizeof bits);
+                    mix(bits);
+                }
+        }
+    }
+    return h == 0 ? 1 : h; // 0 is reserved for "never matches"
+}
+
+/// The live input of a block mapped to `sch` capture channels (as CaptureStore::write maps it).
+inline float mappedLive(const float* const* in, int ch, int sch, int c, int64_t i) noexcept
+{
+    if (ch == sch)
+        return in[c][i];
+    if (ch == 1)
+        return in[0][i];
+    if (sch == 1)
+    {
+        float s = 0.0f;
+        for (int k = 0; k < ch; ++k)
+            s += in[k][i];
+        return s / static_cast<float>(ch);
+    }
+    return c < ch ? in[c][i] : 0.0f;
+}
+
+/// The change-detection rule: RMS(live - capture) > max(abs, rel * RMS(capture)).
+inline bool differs(double diff2, double ref2, double count, float tolAbs, float tolRel) noexcept
+{
+    if (count <= 0)
+        return false;
+    const double rmsDiff = std::sqrt(diff2 / count), rmsRef = std::sqrt(ref2 / count);
+    return rmsDiff > std::max(static_cast<double>(tolAbs), static_cast<double>(tolRel) * rmsRef);
+}
+
+constexpr int64_t kCompareFrames = 1024; ///< change-detection unit (independent of the host block size)
+} // namespace
 
 // ---------------------------------------------------------------------------------------------
 // the core's view of the capture
@@ -230,8 +361,9 @@ void CaptureEngine::prepare(double sampleRate, int maxBlock, int channels)
     maxBlock_ = std::max(1, maxBlock);
     channels_ = std::clamp(channels, 1, kMaxChannels);
     hostRate_.store(sampleRate);
-    const int slots = static_cast<int>(std::ceil(cfg_.fifoSeconds * std::max(1.0, sampleRate) / maxBlock_)) + 4;
-    auto fifo = std::make_unique<CaptureFifo>(slots, maxBlock_, channels_);
+    // fifoSeconds of audio at this rate whatever the block size; headers for blocks down to 16 frames.
+    const auto frames = static_cast<size_t>(std::ceil(cfg_.fifoSeconds * std::max(1.0, sampleRate))) + static_cast<size_t>(maxBlock_) * 2;
+    auto fifo = std::make_unique<CaptureFifo>(frames, frames / 16 + 64, maxBlock_, channels_);
     scratch_.assign(kMaxChannels, std::vector<float>(static_cast<size_t>(maxBlock_), 0.0f));
     for (int c = 0; c < kMaxChannels; ++c)
         scratchPtrs_[static_cast<size_t>(c)] = scratch_[static_cast<size_t>(c)].data();
@@ -305,7 +437,7 @@ void CaptureEngine::process(float* const* io, int channels, int n, const Capture
         }
 
         // 2. output: processed audio where captured + analysed, the live input elsewhere
-        renderOutput(sub.data(), ch, m, pos, realtime);
+        renderOutput(sub.data(), ch, m, pos - origin_.load(std::memory_order_acquire), realtime);
     }
 }
 
@@ -353,6 +485,7 @@ void CaptureEngine::offlineWaitFor(int64_t a, int64_t b) noexcept
 
 void CaptureEngine::renderOutput(float* const* io, int ch, int n, int64_t pos, bool realtime) noexcept
 {
+    // `pos` is in capture samples (timeline - origin)
     if (realtime && core_->auditionOriginal())
         return; // A/B: the original is the live input
     if (!realtime)
@@ -369,15 +502,42 @@ void CaptureEngine::renderOutput(float* const* io, int ch, int n, int64_t pos, b
             std::memset(io[c], 0, static_cast<size_t>(n) * sizeof(float));
         return;
     }
+    const AudioBuffer& src = *mg->audio;
+    const int sch = std::clamp(static_cast<int>(src.data.size()), 1, kMaxChannels);
     const auto& v = mg->valid;
     auto it = std::lower_bound(v.begin(), v.end(), pos, [](const IntervalSet::Interval& x, int64_t p) { return x.second <= p; });
     const int cch = std::clamp(rg->cache->channels(), 1, kMaxChannels);
+    bool overridden = false;
     for (; it != v.end() && it->first < pos + n; ++it)
     {
         const int64_t a = std::max(pos, it->first), b = std::min(pos + n, it->second);
         if (a >= b)
             continue;
         const int m = static_cast<int>(b - a), off = static_cast<int>(a - pos);
+
+        // The live input must still be the audio the render was made from: compare it with the analysed
+        // capture (the change-detection tolerance; O(n), no allocation). Where the track changed, the
+        // live input plays (never the stale render, offline included) and the worker is told.
+        if (static_cast<int64_t>(src.frames()) < b || static_cast<int>(src.data.size()) < sch)
+            continue;
+        double diff2 = 0.0, ref2 = 0.0;
+        for (int c = 0; c < sch; ++c)
+        {
+            const float* st = src.data[static_cast<size_t>(c)].data() + a;
+            for (int i = 0; i < m; ++i)
+            {
+                const float lv = mappedLive(io, ch, sch, c, off + i);
+                const double d = static_cast<double>(lv) - st[i];
+                diff2 += d * d;
+                ref2 += static_cast<double>(st[i]) * st[i];
+            }
+        }
+        if (differs(diff2, ref2, static_cast<double>(m) * sch, cfg_.toleranceAbs, cfg_.toleranceRel))
+        {
+            overridden = true;
+            continue; // the live input stays in io
+        }
+
         rg->cache->read(a, scratchPtrs_.data(), cch, m);
         for (int oc = 0; oc < ch; ++oc)
         {
@@ -400,6 +560,8 @@ void CaptureEngine::renderOutput(float* const* io, int ch, int n, int64_t pos, b
                 std::memset(d, 0, static_cast<size_t>(m) * sizeof(float));
         }
     }
+    if (overridden)
+        liveOverrides_.fetch_add(1, std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -418,6 +580,22 @@ void CaptureEngine::workerLoop()
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             pauseAck_.store(false);
             continue;
+        }
+        // a restore's capture load comes before any audio of the restored session
+        try
+        {
+            runLoad();
+        }
+        catch (...)
+        {
+        }
+        const uint64_t ov = liveOverrides_.load(std::memory_order_relaxed);
+        if (ov != seenOverrides_)
+        {
+            // The audio thread played the live input where it differed from the analysed capture. Those
+            // blocks are in the FIFO too: the change rule (grace + persistence) decides on a re-capture.
+            seenOverrides_ = ov;
+            generation_.fetch_add(1);
         }
         bool any = false;
         {
@@ -499,15 +677,42 @@ void CaptureEngine::handleSlot(int64_t pos, int n, int ch, double rate, bool gap
     }
 }
 
-void CaptureEngine::commit(int64_t pos, int n, const float* const* data, int ch, double rate)
+void CaptureEngine::commit(int64_t absPos, int n, const float* const* data, int ch, double rate)
 {
-    const auto maxFrames = static_cast<int64_t>(cfg_.maxTimelineSeconds * rate);
-    const int64_t a = std::max<int64_t>(pos, 0), b = std::min<int64_t>(pos + n, maxFrames);
-    if (a >= b)
-        return;
     std::lock_guard<CheckedMutex> lk(mu_);
     if (storeRateLocked_ != 0.0 && storeRateLocked_ != rate)
         return; // the capture belongs to another rate (status: rateMismatch)
+    const auto maxFrames = static_cast<int64_t>(cfg_.maxTimelineSeconds * rate);
+    if (!originSet_)
+    {
+        // The first capture of a session fixes the timeline origin: 0, unless this playback starts past
+        // half the capture window (a project with a large start offset): then a quarter window before
+        // it, in whole seconds, so the song fits the window instead of falling outside it.
+        int64_t o = 0;
+        if (absPos > maxFrames / 2)
+        {
+            const auto sr = static_cast<int64_t>(std::llround(rate));
+            o = std::max<int64_t>(0, absPos - maxFrames / 4);
+            o = sr > 0 ? o / sr * sr : o;
+        }
+        origin_.store(o, std::memory_order_release);
+        originSet_ = true;
+    }
+    const int64_t origin = origin_.load(std::memory_order_relaxed);
+    const int64_t pos = absPos - origin; // capture samples from here on
+    const int64_t a = std::max<int64_t>(pos, 0), b = std::min<int64_t>(pos + n, maxFrames);
+    // Outside the window: past its end, or before a non-zero origin (a pre-roll before timeline 0 is
+    // normal and never reported).
+    const bool clipped = (a > pos && origin > 0) || b < pos + n;
+    if (clipped && (!outOfRange_ || absPos == run_.start)) // where the playback left the window
+        outOfRangeAt_ = a > pos ? absPos : origin + std::max(b, pos);
+    if (clipped != outOfRange_)
+    {
+        outOfRange_ = clipped;
+        generation_.fetch_add(1);
+    }
+    if (a >= b)
+        return;
     if (!store_.isOpen())
     {
         const int sch = storeChannels_ > 0 ? storeChannels_ : std::min(ch, CaptureStore::kMaxChannels);
@@ -521,6 +726,10 @@ void CaptureEngine::commit(int64_t pos, int n, const float* const* data, int ch,
         storeChannels_ = sch;
         storeRateLocked_ = rate;
         storeRate_.store(rate);
+        if (chunkFrames_ <= 0)
+            chunkFrames_ = std::max<int64_t>(1, cfg_.fingerprintChunkFrames);
+        fp_.clear(); // a new file: every fingerprint is taken again
+        dirtyChunks_.clear();
     }
     const int sch = store_.channels();
     std::array<const float*, kMaxChannels> live{};
@@ -530,63 +739,77 @@ void CaptureEngine::commit(int64_t pos, int n, const float* const* data, int ch,
         return live.data();
     };
 
-    // already captured: change detection against the stored samples
+    // Already captured: change detection against the stored samples, in kCompareFrames units. The
+    // false-recapture guard (Config::changeGraceSeconds / changePersistSeconds): differences in the first
+    // grace seconds of the run are ignored; a difference re-captures only once it persisted for
+    // changePersistSeconds of consecutive units, and a matching unit discards a shorter one.
+    auto& chg = run_.change;
+    const int64_t graceEnd = run_.start - origin + static_cast<int64_t>(std::llround(cfg_.changeGraceSeconds * rate));
+    const auto persistFrames = std::max<int64_t>(1, static_cast<int64_t>(std::llround(cfg_.changePersistSeconds * rate)));
     const IntervalSet covered = coverage_.intersect(a, b);
     for (const auto& [x0, x1] : covered.intervals())
     {
-        const int m = static_cast<int>(x1 - x0);
-        cmpScratch_.resize(static_cast<size_t>(sch));
-        std::array<float*, kMaxChannels> sp{};
-        for (int c = 0; c < sch; ++c)
+        for (int64_t u = x0; u < x1;)
         {
-            cmpScratch_[static_cast<size_t>(c)].resize(static_cast<size_t>(m));
-            sp[static_cast<size_t>(c)] = cmpScratch_[static_cast<size_t>(c)].data();
-        }
-        if (!store_.read(x0, m, sp.data(), sch))
-            continue;
-        const float* const* in = at(x0);
-        double diff2 = 0.0, ref2 = 0.0;
-        for (int c = 0; c < sch; ++c)
-            for (int i = 0; i < m; ++i)
+            const int64_t u0 = std::max(u, std::min(graceEnd, x1)), u1 = std::min(x1, u0 + kCompareFrames);
+            u = u1;
+            if (u0 >= u1)
+                continue; // inside the grace window
+            const int m = static_cast<int>(u1 - u0);
+            cmpScratch_.resize(static_cast<size_t>(sch));
+            std::array<float*, kMaxChannels> sp{};
+            for (int c = 0; c < sch; ++c)
             {
-                // the live input mapped to the store's channels, as CaptureStore::write maps it
-                float v;
-                if (ch == sch)
-                    v = in[c][i];
-                else if (ch == 1)
-                    v = in[0][i];
-                else if (sch == 1)
-                {
-                    float s = 0.0f;
-                    for (int k = 0; k < ch; ++k)
-                        s += in[k][i];
-                    v = s / static_cast<float>(ch);
-                }
-                else
-                    v = c < ch ? in[c][i] : 0.0f;
-                const double st = sp[static_cast<size_t>(c)][i];
-                diff2 += (v - st) * (v - st);
-                ref2 += st * st;
+                cmpScratch_[static_cast<size_t>(c)].resize(static_cast<size_t>(m));
+                sp[static_cast<size_t>(c)] = cmpScratch_[static_cast<size_t>(c)].data();
             }
-        const double count = static_cast<double>(m) * sch;
-        const double rmsDiff = std::sqrt(diff2 / count), rmsRef = std::sqrt(ref2 / count);
-        if (rmsDiff <= std::max(static_cast<double>(cfg_.toleranceAbs), static_cast<double>(cfg_.toleranceRel) * rmsRef))
-            continue; // the same audio (float noise at most): nothing to do
-        // The user re-recorded / comped this span: re-capture it on this pass, stop playing the stale
-        // render there, re-analyse (edits rebind by the existing rules).
-        if (!store_.write(x0, in, ch, m))
-        {
-            storeFailed_ = true;
-            continue;
+            if (!store_.read(u0, m, sp.data(), sch))
+                continue;
+            const float* const* in = at(u0);
+            double diff2 = 0.0, ref2 = 0.0;
+            for (int c = 0; c < sch; ++c)
+                for (int i = 0; i < m; ++i)
+                {
+                    const double d = static_cast<double>(mappedLive(in, ch, sch, c, i)) - sp[static_cast<size_t>(c)][i];
+                    diff2 += d * d;
+                    ref2 += static_cast<double>(sp[static_cast<size_t>(c)][i]) * sp[static_cast<size_t>(c)][i];
+                }
+            if (!differs(diff2, ref2, static_cast<double>(m) * sch, cfg_.toleranceAbs, cfg_.toleranceRel))
+            {
+                chg = Run::Change{}; // the same audio (float noise at most): a shorter difference was transient
+                continue;
+            }
+            if (chg.active && (u0 != chg.end || ch != chg.ch))
+                chg = Run::Change{};
+            if (!chg.active)
+            {
+                chg.active = true;
+                chg.start = chg.end = u0;
+                chg.ch = ch;
+            }
+            if (chg.confirmed)
+            {
+                markChangedLocked(u0, u1, in, ch);
+                chg.end = u1;
+                continue;
+            }
+            chg.held.resize(static_cast<size_t>(ch));
+            for (int c = 0; c < ch; ++c)
+                chg.held[static_cast<size_t>(c)].insert(chg.held[static_cast<size_t>(c)].end(), in[c], in[c] + m);
+            chg.end = u1;
+            if (chg.end - chg.start >= persistFrames)
+            {
+                // A persistent difference: the user re-recorded / comped this span. Re-capture it (from
+                // where the difference began), stop playing the stale render there, re-analyse (edits
+                // rebind by the existing rules).
+                std::array<const float*, kMaxChannels> hp{};
+                for (int c = 0; c < ch; ++c)
+                    hp[static_cast<size_t>(c)] = chg.held[static_cast<size_t>(c)].data();
+                markChangedLocked(chg.start, chg.end, hp.data(), ch);
+                chg.confirmed = true;
+                chg.held.clear();
+            }
         }
-        changed_.add(x0, x1);
-        valid_.subtract(x0, x1);
-        for (auto& s : snapshots_)
-            s.invalidated.add(x0, x1);
-        refreshDue_ = true;
-        ++changes_;
-        lastCommit_ = std::chrono::steady_clock::now();
-        publishMapLocked();
     }
 
     // new audio
@@ -602,12 +825,42 @@ void CaptureEngine::commit(int64_t pos, int n, const float* const* data, int ch,
         }
         coverage_.add(x0, x1);
         missing_.subtract(x0, x1);
+        markDirtyLocked(x0, x1);
         newFrames_ += x1 - x0;
         manifestDirty_ = true;
         lastCommit_ = std::chrono::steady_clock::now();
     }
     if (!fresh.empty())
+    {
+        chg = Run::Change{}; // uncaptured frames break a pending difference
         generation_.fetch_add(1);
+    }
+}
+
+void CaptureEngine::markChangedLocked(int64_t x0, int64_t x1, const float* const* in, int ch)
+{
+    if (!store_.write(x0, in, ch, static_cast<int>(x1 - x0)))
+    {
+        storeFailed_ = true;
+        return;
+    }
+    markDirtyLocked(x0, x1);
+    manifestDirty_ = true;
+    changed_.add(x0, x1);
+    valid_.subtract(x0, x1);
+    for (auto& s : snapshots_)
+        s.invalidated.add(x0, x1);
+    refreshDue_ = true;
+    ++changes_;
+    lastCommit_ = std::chrono::steady_clock::now();
+    publishMapLocked();
+}
+
+void CaptureEngine::markDirtyLocked(int64_t x0, int64_t x1)
+{
+    if (chunkFrames_ <= 0 || x1 <= x0)
+        return;
+    dirtyChunks_.add(x0 / chunkFrames_, (x1 - 1) / chunkFrames_ + 1);
 }
 
 void CaptureEngine::maybeRefresh()
@@ -626,7 +879,8 @@ void CaptureEngine::maybeRefresh()
         // While a long first pass plays, the threshold grows with the capture (every re-analysis reads
         // the whole capture): total work stays linear in the song length instead of quadratic.
         const auto refreshFrames = std::max(static_cast<int64_t>(cfg_.refreshSeconds * storeRateLocked_), coverage_.total() / 8);
-        const bool force = (refreshDue_ || newFrames_ > 0) && forceRefresh_.exchange(false);
+        // a request covers what is captured now (a stale request never fires later, mid-pass)
+        const bool force = forceRefresh_.exchange(false) && (refreshDue_ || newFrames_ > 0);
         const bool due = (refreshDue_ || newFrames_ > 0) && (idle || force || newFrames_ >= refreshFrames);
         if (manifestDirty_ && (due || idle))
         {
@@ -724,15 +978,44 @@ void CaptureEngine::publishMapLocked()
     generation_.fetch_add(1);
 }
 
-std::vector<uint8_t> CaptureEngine::manifestLocked() const
+std::vector<uint8_t> CaptureEngine::manifestLocked()
 {
     CaptureManifest m;
     m.sampleRate = storeRateLocked_;
     m.channels = storeChannels_ > 0 ? storeChannels_ : 1;
     m.coverage = coverage_;
     m.coverage.add(missing_); // never forget a reference only because its audio is missing right now
+    m.origin = origin_.load();
     if (m.sampleRate <= 0)
         return {};
+    if (chunkFrames_ > 0)
+    {
+        // Fingerprints: the content of coverage ∩ chunk in the file. Re-taken only for chunks written
+        // since; a chunk that still has missing audio keeps the fingerprint it was restored with (0, "never
+        // matches", if none), so a later restore never trusts audio this session did not capture.
+        const int64_t C = chunkFrames_;
+        std::vector<std::pair<int64_t, uint64_t>> out;
+        std::vector<std::vector<float>> scratch;
+        int64_t last = -1;
+        for (const auto& [s0, s1] : m.coverage.intervals())
+            for (int64_t k = std::max(last + 1, s0 / C); k <= (s1 - 1) / C; ++k)
+            {
+                last = k;
+                auto it = std::lower_bound(fp_.begin(), fp_.end(), k, [](const std::pair<int64_t, uint64_t>& x, int64_t v) { return x.first < v; });
+                const bool has = it != fp_.end() && it->first == k;
+                const uint64_t existing = has ? it->second : 0;
+                uint64_t h = existing;
+                if (missing_.overlaps(k * C, (k + 1) * C))
+                    h = existing;
+                else if ((dirtyChunks_.overlaps(k, k + 1) || !has) && store_.isOpen())
+                    h = fingerprintOf(store_, m.coverage.intersect(k * C, (k + 1) * C), scratch);
+                out.emplace_back(k, h);
+            }
+        fp_ = std::move(out);
+        dirtyChunks_.clear();
+        m.chunkFrames = C;
+        m.fingerprints = fp_;
+    }
     return m.encode();
 }
 
@@ -756,16 +1039,24 @@ RestoreReport CaptureEngine::setState(const uint8_t* data, size_t size)
     // Stop the core reading the current store before it is replaced.
     core_->sampleAccessChanged(kSourceId, false, nullptr);
     RestoreReport rep = core_->restore(data, size, RestoreMapping{});
-    bool access = false;
-    SourceDesc desc = descOf(0.0, 1, 0);
-    bool setKey = false;
-    std::array<uint8_t, 16> key{};
-    std::vector<uint8_t> manifestBytes;
-    if (rep.applied)
+    if (!rep.applied)
     {
-        CaptureManifest man;
-        const bool hasMan = CaptureManifest::decode(core_->sessionBlob(), man);
-        const auto restoredKey = core_->sessionKey();
+        // decode failure: the live session (edits and capture) stays as it was
+        bool access = false;
+        {
+            std::lock_guard<CheckedMutex> lk(mu_);
+            access = accessGiven_;
+        }
+        if (access)
+            core_->sampleAccessChanged(kSourceId, true, reader_);
+        coreChanged_.store(true);
+        generation_.fetch_add(1);
+        return rep;
+    }
+    CaptureManifest man;
+    const bool hasMan = CaptureManifest::decode(core_->sessionBlob(), man);
+    const auto restoredKey = core_->sessionKey();
+    {
         std::lock_guard<std::mutex> fl(fifoMu_); // the worker is not inside handleSlot / commit
         std::lock_guard<CheckedMutex> lk(mu_);
         if (fifo_)
@@ -790,6 +1081,14 @@ RestoreReport CaptureEngine::setState(const uint8_t* data, size_t size)
         storeRate_.store(0.0);
         newFrames_ = 0;
         refreshDue_ = manifestDirty_ = false;
+        origin_.store(0);
+        originSet_ = outOfRange_ = false;
+        outOfRangeAt_ = 0;
+        chunkFrames_ = 0;
+        fp_.clear();
+        dirtyChunks_.clear();
+        load_.reset();
+        ++loadEpoch_;
         if (restoredKey)
             key_ = *restoredKey;
         dir_ = cfg_.capturesRoot / sessionKeyHex(key_);
@@ -798,66 +1097,133 @@ RestoreReport CaptureEngine::setState(const uint8_t* data, size_t size)
             storeRateLocked_ = man.sampleRate; // the edits' timeline belongs to this rate
             storeChannels_ = man.channels;
             storeRate_.store(man.sampleRate);
-            auto r = store_.open(dir_, man.sampleRate, man.channels);
-            if (r == CaptureStore::OpenResult::Locked)
-            {
-                // Another instance has this session open (a duplicated track / pasted settings): fork it so
-                // the two never write one capture.
-                const auto newKey = randomKey();
-                const auto newDir = cfg_.capturesRoot / sessionKeyHex(newKey);
-                std::error_code ec;
-                std::filesystem::create_directories(newDir, ec);
-                std::filesystem::copy_file(dir_ / CaptureStore::kFileName, newDir / CaptureStore::kFileName,
-                                           std::filesystem::copy_options::overwrite_existing, ec);
-                key_ = newKey;
-                dir_ = newDir;
-                forked_ = true;
-                setKey = true;
-                r = store_.open(dir_, man.sampleRate, man.channels);
-            }
-            if (r == CaptureStore::OpenResult::Ok)
-            {
-                coverage_ = man.coverage;
-                coverage_.clipTo(0, store_.frames());
-            }
-            else
-                store_.close(); // missing / unreadable: a new capture file is made by the next pass
+            origin_.store(man.origin);
+            originSet_ = true;
+            chunkFrames_ = man.chunkFrames > 0 ? man.chunkFrames : std::max<int64_t>(1, cfg_.fingerprintChunkFrames);
+            if (man.chunkFrames > 0)
+                fp_ = man.fingerprints;
+            // Until the worker has opened (forked, if another instance holds it) and verified the file,
+            // the references count as missing; offline bounces wait for them (pending).
             missing_ = man.coverage;
-            missing_.subtract(coverage_);
-            if (!coverage_.empty())
-            {
-                desc = descOf(man.sampleRate, man.channels, coverage_.end());
-                pending_ = coverage_; // offline bounces wait for this to be analysed
-                accessGiven_ = true;
-                access = true;
-            }
-            manifestBytes = manifestLocked();
+            pending_ = man.coverage;
+            load_ = LoadJob{loadEpoch_, man, dir_};
         }
-        key = key_;
-        mapAudio_.reset();
+        loading_.store(hasMan);
         publishMapLocked();
     }
-    if (setKey)
-        core_->setSessionKey(key);
-    if (rep.applied)
-    {
-        core_->setSessionBlob(std::move(manifestBytes));
-        core_->sourceCreated(desc);
-        core_->sourceContentChanged(kSourceId); // the previous capture's samples / analysis are gone
-        if (access)
-            core_->sampleAccessChanged(kSourceId, true, reader_);
-    }
-    else
-    {
-        // decode failure: the live session (edits and capture) stays as it was
-        std::lock_guard<CheckedMutex> lk(mu_);
-        access = accessGiven_;
-    }
-    if (!rep.applied && access)
-        core_->sampleAccessChanged(kSourceId, true, reader_);
+    if (!hasMan)
+        core_->setSessionBlob({});
+    core_->sourceCreated(descOf(0.0, 1, 0));
+    core_->sourceContentChanged(kSourceId); // the previous capture's samples / analysis are gone
     coreChanged_.store(true);
     generation_.fetch_add(1);
     return rep;
+}
+
+void CaptureEngine::runLoad()
+{
+    // A restore's file work, on the worker and outside every engine lock: open (or fork: clonefile, a
+    // copy only where cloning is unavailable), then verify each chunk's fingerprint.
+    std::optional<LoadJob> job;
+    {
+        std::lock_guard<CheckedMutex> lk(mu_);
+        if (!load_)
+            return;
+        job = load_;
+    }
+    if (cfg_.loadDelayForTest.count() > 0)
+    {
+        const auto until = std::chrono::steady_clock::now() + cfg_.loadDelayForTest;
+        while (std::chrono::steady_clock::now() < until && !stopping_.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const CaptureManifest& man = job->man;
+    CaptureStore st;
+    std::filesystem::path dir = job->dir;
+    std::array<uint8_t, 16> newKey{};
+    bool forked = false;
+    auto r = st.open(dir, man.sampleRate, man.channels);
+    if (r == CaptureStore::OpenResult::Locked)
+    {
+        // Another instance has this session open (a duplicated track / pasted settings): fork it so the
+        // two never write one capture. APFS clones are instant and share blocks until written.
+        newKey = randomKey();
+        const auto newDir = cfg_.capturesRoot / sessionKeyHex(newKey);
+        std::error_code ec;
+        std::filesystem::create_directories(newDir, ec);
+        const auto src = dir / CaptureStore::kFileName, dst = newDir / CaptureStore::kFileName;
+        if (::clonefile(src.c_str(), dst.c_str(), 0) != 0)
+        {
+            std::filesystem::remove(dst, ec);
+            std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        dir = newDir;
+        forked = true;
+        r = st.open(dir, man.sampleRate, man.channels);
+    }
+    IntervalSet cov;
+    if (r == CaptureStore::OpenResult::Ok)
+    {
+        cov = man.coverage;
+        cov.clipTo(0, st.frames());
+        if (man.chunkFrames > 0)
+        {
+            // Another project sharing this session key may have rewritten the file: a chunk whose content
+            // no longer matches is missing (re-captured on the next pass; edits kept).
+            std::vector<std::vector<float>> scratch;
+            const int64_t C = man.chunkFrames;
+            for (const auto& [k, h] : man.fingerprints)
+            {
+                if (stopping_.load())
+                    return;
+                if (fingerprintOf(st, man.coverage.intersect(k * C, (k + 1) * C), scratch) != h)
+                    cov.subtract(k * C, (k + 1) * C);
+            }
+        }
+    }
+    else
+        st.close(); // missing / unreadable: a new capture file is made by the next pass
+
+    SourceDesc desc = descOf(0.0, 1, 0);
+    bool access = false;
+    std::vector<uint8_t> manifest;
+    std::array<uint8_t, 16> key{};
+    {
+        std::lock_guard<CheckedMutex> lk(mu_);
+        if (!load_ || load_->epoch != job->epoch)
+            return; // superseded by another restore (st closes here)
+        load_.reset();
+        store_.swap(st);
+        if (forked)
+        {
+            key_ = newKey;
+            dir_ = dir;
+            forked_ = true;
+        }
+        coverage_ = cov;
+        missing_ = man.coverage;
+        missing_.subtract(coverage_);
+        pending_ = coverage_;
+        if (!coverage_.empty())
+        {
+            desc = descOf(man.sampleRate, man.channels, coverage_.end());
+            accessGiven_ = true;
+            access = true;
+        }
+        manifest = manifestLocked();
+        key = key_;
+        loading_.store(false);
+        publishMapLocked();
+    }
+    if (forked)
+        core_->setSessionKey(key);
+    core_->setSessionBlob(std::move(manifest));
+    core_->sourceCreated(desc);
+    core_->sourceContentChanged(kSourceId);
+    if (access)
+        core_->sampleAccessChanged(kSourceId, true, reader_);
+    coreChanged_.store(true);
+    generation_.fetch_add(1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -875,9 +1241,18 @@ CaptureStatus CaptureEngine::status() const
     out.analysis = st.state;
     out.progress = st.progress;
     out.droppedBlocks = dropped_.load();
+    out.liveOverrides = liveOverrides_.load();
     std::lock_guard<CheckedMutex> lk(mu_);
+    out.loading = loading_.load();
     out.captured = !coverage_.empty();
-    out.filesMissing = !missing_.empty();
+    out.filesMissing = !out.loading && !missing_.empty();
+    out.timelineOrigin = origin_.load();
+    out.outOfRange = outOfRange_;
+    out.outOfRangeAt = outOfRangeAt_;
+    {
+        const double r = storeRateLocked_ > 0 ? storeRateLocked_ : hostRate_.load();
+        out.windowFrames = static_cast<int64_t>(cfg_.maxTimelineSeconds * (r > 0 ? r : 48000.0));
+    }
     out.storeFailed = storeFailed_;
     out.forked = forked_;
     out.sampleRate = storeRateLocked_;
@@ -932,7 +1307,7 @@ bool CaptureEngine::waitUntilSettled(std::chrono::milliseconds timeout)
             fifoEmpty = !fifo_ || fifo_->empty();
         }
         bool settled = false;
-        if (fifoEmpty && core_->waitForAnalysisIdle(std::chrono::milliseconds(0)) && !coreChanged_.load())
+        if (fifoEmpty && !loading_.load() && core_->waitForAnalysisIdle(std::chrono::milliseconds(0)) && !coreChanged_.load())
         {
             std::lock_guard<CheckedMutex> lk(mu_);
             IntervalSet notPlayable = coverage_;
@@ -954,12 +1329,24 @@ bool CaptureEngine::waitUntilCaptured(std::chrono::milliseconds timeout)
         {
             // the worker holds fifoMu_ while it handles slots: empty under the lock means all handled
             std::lock_guard<std::mutex> fl(fifoMu_);
-            if (!fifo_ || fifo_->empty())
+            if ((!fifo_ || fifo_->empty()) && !loading_.load())
                 return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return false;
+}
+
+bool CaptureEngine::waitUntilLoaded(std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (loading_.load())
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 void CaptureEngine::pauseWorkerForTest(bool paused)

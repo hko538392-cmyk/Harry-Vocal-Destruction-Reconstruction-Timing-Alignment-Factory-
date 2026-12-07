@@ -22,9 +22,15 @@ juce::String captureStatusLine(const plugin::CaptureStatus& st, bool recoveryAva
         parts.add("Captured at " + juce::String(st.sampleRate, 0) + " Hz: set the project to that rate to hear the edits");
     if (st.storeFailed)
         parts.add("Cannot write the capture file in " + juce::String(st.captureDir));
+    if (st.loading)
+        parts.add("Loading the captured audio...");
     if (st.filesMissing)
-        parts.add("Captured audio is missing (edits kept): play the track to re-capture it");
-    if (!st.captured && !st.filesMissing)
+        parts.add("Captured audio is missing or was changed by another copy of this project (edits kept): play the track to re-capture it");
+    if (st.outOfRange)
+        parts.add("Playback at " + formatTimelinePosition(st.outOfRangeAt, st.sampleRate) + " is outside the capture range ("
+                  + formatTimelinePosition(st.timelineOrigin, st.sampleRate) + "-"
+                  + formatTimelinePosition(st.timelineOrigin + st.windowFrames, st.sampleRate) + "): nothing there is captured");
+    if (!st.captured && !st.filesMissing && !st.loading && !st.outOfRange)
         parts.add("Play the track once to load it");
     if (st.captured)
     {
@@ -55,7 +61,8 @@ juce::String captureStatusLine(const plugin::CaptureStatus& st, bool recoveryAva
                 break;
             }
             if (spans.size() < 4)
-                spans.add(formatTimelinePosition(s.start, st.sampleRate) + "-" + formatTimelinePosition(s.end, st.sampleRate) + " " + what);
+                spans.add(formatTimelinePosition(st.timelineOrigin + s.start, st.sampleRate) + "-"
+                          + formatTimelinePosition(st.timelineOrigin + s.end, st.sampleRate) + " " + what);
         }
         juce::String line = spans.joinIntoString("  ·  ");
         if (st.spans.size() > 4)
@@ -109,7 +116,7 @@ std::vector<TrackSnapshot> CaptureBackend::tracks()
         if (!st.spans.empty())
             len = std::max(len, st.spans.back().end);
         t.length = len;
-        t.timelineOffset = 0; // the capture's sample t is timeline sample t
+        t.timelineOffset = st.timelineOrigin; // the capture's sample t is timeline sample origin + t
         const plugin::SourceStatus ss = core.sourceStatus(CaptureEngine::kSourceId);
         t.state = ss.state;
         t.progress = ss.progress;

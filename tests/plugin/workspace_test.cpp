@@ -557,3 +557,36 @@ TEST_CASE("logic_editor_arms_itself_and_shows_capture_progress_without_any_captu
     REQUIRE(ws.setNotePitchOffset(plugin::CaptureEngine::kModId, note.range, 100.0f));
     CHECK(engine.core().editSnapshot(plugin::CaptureEngine::kModId).noteEdits.size() == 1);
 }
+
+TEST_CASE("logic_status_line_reports_loading_out_of_range_and_timeline_positions", "[workspace][capture]")
+{
+    plugin::CaptureStatus st;
+    st.sampleRate = 48000.0;
+    st.windowFrames = 4 * 48000;
+
+    // a restore is loading: no "play the track" prompt yet
+    st.loading = true;
+    juce::String line = captureStatusLine(st, false, 0);
+    CHECK(line.contains("Loading the captured audio"));
+    CHECK_FALSE(line.contains("Play the track once"));
+
+    // playback outside the capture window (e.g. a project start offset): said, never silent
+    st.loading = false;
+    st.timelineOrigin = 9 * 48000;
+    st.outOfRange = true;
+    st.outOfRangeAt = 13 * 48000 + 24000;
+    line = captureStatusLine(st, false, 0);
+    CHECK(line.contains("Playback at 0:13.5 is outside the capture range (0:09.0-0:13.0)"));
+    CHECK_FALSE(line.contains("Play the track once"));
+
+    // spans are shown at their timeline positions (origin + capture sample)
+    st.outOfRange = false;
+    st.captured = true;
+    plugin::CaptureSpan s;
+    s.start = 48000;
+    s.end = 2 * 48000;
+    s.state = plugin::SpanState::Ready;
+    st.spans.push_back(s);
+    line = captureStatusLine(st, false, 0);
+    CHECK(line.contains("0:10.0-0:11.0 ready"));
+}
