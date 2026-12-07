@@ -1,4 +1,5 @@
-# HVDA Editor (ARA, AU + VST3) and HVDA Live (stub, AU + VST3).
+# HVDA Editor (ARA, AU + VST3), HVDA Editor for Logic (non-ARA auto-capture, AU + VST3) and HVDA Live
+# (stub, AU + VST3).
 # IDs, codes and buses are pinned by the global constraints; never derive them from the bundle ID.
 # The framework-free core (plugin/core) is added by the top-level CMakeLists in every config.
 
@@ -60,7 +61,31 @@ juce_add_plugin(HvdaLive
 
 target_sources(HvdaLive PRIVATE live/PluginProcessor.cpp)
 
-foreach(t HvdaEditor HvdaLive)
+# HVDA Editor for Logic: native Logic Pro hosts AUs out of process, where ARA is unavailable, so this
+# separate plug-in captures the track on first playback instead (CaptureEngine, plugin/core) and shares
+# ControllerCore / the Workspace with the ARA version. Installs alongside it. IDs pinned (task 14b); the
+# display name may change. JUCE's default AU resourceUsage is kept (file read / write out of process).
+juce_add_plugin(HvdaLogic
+  VERSION "${PROJECT_VERSION}"
+  COMPANY_NAME "${HVDA_COMPANY}"
+  PRODUCT_NAME "HVDA Editor for Logic"
+  BUNDLE_ID com.hvda.editor.logic
+  PLUGIN_MANUFACTURER_CODE Hvda
+  PLUGIN_CODE Hvlg
+  FORMATS AU VST3
+  IS_SYNTH FALSE
+  NEEDS_MIDI_INPUT FALSE
+  NEEDS_MIDI_OUTPUT FALSE
+  IS_MIDI_EFFECT FALSE
+  EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+  COPY_PLUGIN_AFTER_BUILD FALSE
+  AU_MAIN_TYPE kAudioUnitType_Effect
+  VST3_CATEGORIES Fx
+  IS_ARA_EFFECT FALSE)
+
+target_sources(HvdaLogic PRIVATE logic/LogicProcessor.cpp logic/LogicEditor.cpp)
+
+foreach(t HvdaEditor HvdaLive HvdaLogic)
   target_compile_definitions(${t} PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
@@ -72,6 +97,7 @@ foreach(t HvdaEditor HvdaLive)
 endforeach()
 
 target_link_libraries(HvdaEditor PRIVATE hvda_plugin_core hvda_ui_juce)
+target_link_libraries(HvdaLogic PRIVATE hvda_plugin_core hvda_logic_ui hvda_ui_juce)
 # ARA SDK 2.2 vs JUCE 8.0.17 file-name shim (see plugin/ara_compat/.../ARAChannelFormat.cpp).
 target_include_directories(HvdaEditor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ara_compat")
 target_compile_definitions(HvdaEditor PUBLIC
@@ -79,7 +105,7 @@ target_compile_definitions(HvdaEditor PUBLIC
   HVDA_DEBUG_CORRUPT_NEXT_STORE=$<BOOL:${HVDA_DEBUG_CORRUPT_NEXT_STORE}>)
 
 # Post-build ad-hoc signature on every bundle (hosts and auval reject unsigned arm64 plug-ins).
-foreach(t HvdaEditor_AU HvdaEditor_VST3 HvdaLive_AU HvdaLive_VST3)
+foreach(t HvdaEditor_AU HvdaEditor_VST3 HvdaLive_AU HvdaLive_VST3 HvdaLogic_AU HvdaLogic_VST3)
   if(TARGET ${t})
     add_custom_command(TARGET ${t} POST_BUILD
       COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:${t}>"

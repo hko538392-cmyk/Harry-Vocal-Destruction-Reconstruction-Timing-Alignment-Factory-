@@ -180,6 +180,9 @@ public:
         std::function<void(const std::string& sourceId)> onSourceStatus;
         /// Called (no lock held) after an edit / undo / redo / restore changed a modification's audio.
         std::function<void(const std::string& modId)> onModificationChanged;
+        /// Content hashes of sources are stored in, and checked against, the host blob (ARA). The capture
+        /// plug-in turns this off: its single source grows with every pass, so a hash would always differ.
+        bool sourceHashes = true;
     };
 
     explicit ControllerCore(Config cfg);
@@ -205,6 +208,11 @@ public:
     void sourceContentChanged(const std::string& sourceId);
     /// Host or user asked for (re-)analysis: queues it if not loaded/analysed.
     void requestAnalysis(const std::string& sourceId);
+    /// Re-reads and re-analyses a loaded source WITHOUT dropping what plays meanwhile (capture plug-in:
+    /// the capture grew or changed). Unlike sourceContentChanged, the current samples, analysis and
+    /// renders stay published until the new analysis replaces them; edits rebind to the new notes. A
+    /// request while a read is running queues one more. Never used by the ARA shell.
+    void refreshSource(const std::string& sourceId);
 
     std::shared_ptr<ModHandle> modificationCreated(const std::string& modId, const std::string& sourceId,
                                                    const std::optional<std::string>& cloneOf);
@@ -258,6 +266,14 @@ public:
     uint64_t revision() const;
     size_t modificationCount() const;
     std::optional<std::array<uint8_t, 16>> sessionKey() const;
+    /// Sets the session key (crash-mirror key) up front; a source-hash key is then never derived. A
+    /// restore still adopts the blob's key. Used by the capture plug-in (a random key per session).
+    void setSessionKey(const std::array<uint8_t, 16>& key);
+    /// Opaque adapter data stored with the edits (SessionState::sessionBlob): the capture plug-in keeps its
+    /// capture references here. Empty unless set (the ARA shell never sets it). restore() adopts the
+    /// blob's (unless filtered).
+    void setSessionBlob(std::vector<uint8_t> blob);
+    std::vector<uint8_t> sessionBlob() const;
     RenderPool& renderPool() noexcept { return *pool_; }
 
     // ---- rendering ----
@@ -324,6 +340,7 @@ private:
         std::optional<ContentHash> hash, expectedHash;
         bool hashMismatch = false;
         uint64_t loads = 0;
+        bool keepWhileRefreshing = false; ///< refreshSource(): keep the old audio + analysis until replaced
     };
 
     void requestLocked(const std::shared_ptr<Source>& s);
@@ -354,6 +371,7 @@ private:
     std::map<std::string, std::shared_ptr<Source>> sources_;
     std::map<std::string, std::shared_ptr<ModHandle>> mods_;
     std::optional<std::array<uint8_t, 16>> sessionKey_;
+    std::vector<uint8_t> sessionBlob_;
     uint32_t recoveryReasons_ = kRecoveryNone;
     std::optional<SessionState> recoveryCandidate_;
     /// The archive-id mapping of the restore that captured recoveryCandidate_, materialised then (the

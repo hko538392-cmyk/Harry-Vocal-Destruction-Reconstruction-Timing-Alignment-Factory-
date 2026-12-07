@@ -63,10 +63,12 @@ add_subdirectory(plugin/core)
 if((HVDA_BUILD_PLUGIN OR HVDA_BUILD_UI) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin/editor/ui/CMakeLists.txt")
   add_subdirectory(JUCE)
   add_subdirectory(plugin/editor/ui)
+  add_subdirectory(plugin/logic/ui) # HVDA Editor for Logic's workspace backend (capture engine)
 endif()
 add_subdirectory(tests)
 
 if(HVDA_BUILD_PLUGIN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin/CMakeLists.txt")
   add_subdirectory(plugin)
+  add_subdirectory(tools/auhost) # out-of-process AU check for HVDA Editor for Logic (scripts/validate.sh)
 endif()
 

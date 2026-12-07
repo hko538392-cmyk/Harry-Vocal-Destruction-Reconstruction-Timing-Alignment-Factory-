@@ -287,6 +287,19 @@ void ControllerCore::requestAnalysis(const std::string& sourceId)
         requestLocked(it->second);
 }
 
+void ControllerCore::refreshSource(const std::string& sourceId)
+{
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = sources_.find(sourceId);
+        if (it == sources_.end())
+            return;
+        it->second->keepWhileRefreshing = true;
+        requestLocked(it->second);
+    }
+    notifySource(sourceId);
+}
+
 // ---------------------------------------------------------------------------------------------
 // analysis workers
 
@@ -433,7 +446,10 @@ void ControllerCore::runJob(const std::string& sourceId)
             finish(AnalysisState::WaitingForAccess);
             return;
         }
-        s->audio = audio;
+        // refreshSource(): the previous samples + analysis keep playing until the new analysis is ready.
+        const bool keep = s->keepWhileRefreshing && s->audio && s->analysis;
+        if (!keep)
+            s->audio = audio;
         s->hash = hash;
         ++s->loads;
         if (s->expectedHash && *s->expectedHash != hash)
@@ -445,9 +461,10 @@ void ControllerCore::runJob(const std::string& sourceId)
         s->state = AnalysisState::Analysing;
         s->progress.store(0.25f);
         updateSessionKeyLocked();
-        for (auto& m : mods_)
-            if (m.second->sourceId() == s->desc.persistentId) // current id (the source may have been rekeyed)
-                publishRenderLocked(*m.second, s); // original audio plays from here on
+        if (!keep)
+            for (auto& m : mods_)
+                if (m.second->sourceId() == s->desc.persistentId) // current id (the source may have been rekeyed)
+                    publishRenderLocked(*m.second, s); // original audio plays from here on
         stateCv_.notify_all();
     }
     notifySource(sourceId);
@@ -488,6 +505,7 @@ void ControllerCore::runJob(const std::string& sourceId)
             finish(AnalysisState::WaitingForAccess);
             return;
         }
+        s->audio = audio; // (already, unless a refresh kept the previous samples until now)
         s->analysis = std::make_shared<const AnalysedSource>(std::move(*an));
         s->progress.store(1.0f);
         for (auto& m : mods_)
@@ -788,6 +806,9 @@ std::optional<SessionState> ControllerCore::snapshotLocked(const std::function<b
     }
     if (sessionKey_)
         st.sessionKey = *sessionKey_;
+    st.sessionBlob = sessionBlob_;
+    if (!cfg_.sourceHashes)
+        return st;
     std::set<std::string> srcIds;
     for (const auto& m : st.modifications)
         srcIds.insert(m.sourcePersistentId);
@@ -882,6 +903,8 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
         // A filtered restore imports objects from another document: its key names that document's mirror.
         if (!mapping.filtered && !keyIsZero(st.sessionKey))
             sessionKey_ = st.sessionKey;
+        if (!mapping.filtered)
+            sessionBlob_ = st.sessionBlob;
         // Modification and source ids are separate namespaces (a source may share a modification's id).
         IdRemaps remaps;
         remaps.modification = [&](const std::string& id) { return modMap(id).value_or(id); };
@@ -893,6 +916,8 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
                 restoredMods.push_back(*live);
         for (const auto& [archivedSrc, h] : st.sourceHashes)
         {
+            if (!cfg_.sourceHashes)
+                break;
             const auto live = srcMap(archivedSrc);
             if (!live)
                 continue;
@@ -1255,6 +1280,28 @@ std::optional<std::array<uint8_t, 16>> ControllerCore::sessionKey() const
 {
     std::lock_guard<std::mutex> lk(mu_);
     return sessionKey_;
+}
+
+void ControllerCore::setSessionKey(const std::array<uint8_t, 16>& key)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    sessionKey_ = key;
+    mirrorDirty_ = true;
+}
+
+void ControllerCore::setSessionBlob(std::vector<uint8_t> blob)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    if (blob == sessionBlob_)
+        return;
+    sessionBlob_ = std::move(blob);
+    mirrorDirty_ = true;
+}
+
+std::vector<uint8_t> ControllerCore::sessionBlob() const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    return sessionBlob_;
 }
 
 // ---------------------------------------------------------------------------------------------
