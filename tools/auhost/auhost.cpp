@@ -4,7 +4,9 @@
 // ~/Music/HVDA/Captures/<session key>/capture.wav (file write from the sandboxed hosting process), and
 // keep only references in its state (ClassInfo). Removes the capture it made.
 //
-//   hvda_auhost [type subtype manufacturer]   (default: aufx Hvlg Hvda)
+//   hvda_auhost [--peers] [type subtype manufacturer]   (default: aufx Hvlg Hvda)
+//   --peers: loads TWO instances out of process and prints the peer count each one logged
+//   (~/Music/HVDA/Logs/peers.log) from its heartbeat in ~/Music/HVDA/Peers: the peer discovery probe.
 // Exit 0 = PASS, 1 = FAIL, 77 = SKIP (component not installed).
 
 #include <AudioToolbox/AudioToolbox.h>
@@ -16,6 +18,11 @@
 #include <unistd.h>
 
 #include <cmath>
+#include <cstdlib>
+#include <chrono>
+#include <fstream>
+#include <iterator>
+#include <set>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -109,22 +116,10 @@ int fail(const char* what, OSStatus st = noErr)
     std::fprintf(stderr, "FAIL: %s (OSStatus %d)\n", what, static_cast<int>(st));
     return 1;
 }
-} // namespace
-
-int main(int argc, char** argv)
+// Instantiates `comp` OUT OF PROCESS (like native Logic Pro), sets the stereo float format, the render callback and the
+// host callbacks and initialises it. 0 = ok, else a printed FAIL (the caller returns 1).
+int openUnit(AudioComponent comp, AudioUnit& unitOut)
 {
-    AudioComponentDescription desc{};
-    desc.componentType = fourcc(argc > 3 ? argv[1] : "aufx");
-    desc.componentSubType = fourcc(argc > 3 ? argv[2] : "Hvlg");
-    desc.componentManufacturer = fourcc(argc > 3 ? argv[3] : "Hvda");
-    AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
-    if (comp == nullptr)
-    {
-        std::fprintf(stderr, "SKIP: component not installed\n");
-        return 77;
-    }
-
-    // Out of process, like native Logic Pro.
     __block AudioUnit unit = nullptr;
     __block OSStatus instErr = noErr;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -172,6 +167,194 @@ int main(int argc, char** argv)
         return fail("host callbacks", st);
     if ((st = AudioUnitInitialize(unit)) != noErr)
         return fail("initialize", st);
+    unitOut = unit;
+    return 0;
+}
+
+std::string readText(const std::filesystem::path& p)
+{
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+std::string jsonString(const std::string& doc, const char* key)
+{
+    const std::string k = std::string("\"") + key + "\":\"";
+    const auto at = doc.find(k);
+    if (at == std::string::npos)
+        return {};
+    const auto from = at + k.size();
+    return doc.substr(from, doc.find('"', from) - from);
+}
+
+double jsonNumber(const std::string& doc, const char* key)
+{
+    const std::string k = std::string("\"") + key + "\":";
+    const auto at = doc.find(k);
+    return at == std::string::npos ? 0.0 : std::atof(doc.c_str() + at + k.size());
+}
+
+std::filesystem::path realHome()
+{
+    const passwd* pw = getpwuid(getuid());
+    return pw ? pw->pw_dir : "/";
+}
+
+// Pulls one block through `unit` at `pos` (transport playing, or stopped).
+OSStatus renderBlock(AudioUnit unit, int64_t pos, bool playing)
+{
+    static std::vector<float> l(kBlock), r(kBlock);
+    std::vector<uint8_t> storage(offsetof(AudioBufferList, mBuffers) + sizeof(AudioBuffer) * kChannels);
+    auto* abl = reinterpret_cast<AudioBufferList*>(storage.data());
+    abl->mNumberBuffers = kChannels;
+    abl->mBuffers[0] = {1, kBlock * 4, l.data()};
+    abl->mBuffers[1] = {1, kBlock * 4, r.data()};
+    g_host.playing = playing;
+    g_host.samplePos = static_cast<Float64>(pos);
+    AudioTimeStamp ts{};
+    ts.mSampleTime = static_cast<Float64>(pos);
+    ts.mFlags = kAudioTimeStampSampleTimeValid;
+    AudioUnitRenderActionFlags flags = 0;
+    return AudioUnitRender(unit, &flags, &ts, 0, kBlock, abl);
+}
+
+// Two instances of the plug-in loaded OUT OF PROCESS side by side (what two HVDA tracks in Logic are).
+// Each one writes ~/Music/HVDA/Peers/<id>.json and logs to ~/Music/HVDA/Logs/peers.log; this prints, for
+// each, the peer count it logged. PASS = both instances saw (at least) two peers.
+int runPeers(AudioComponent comp)
+{
+    namespace fs = std::filesystem;
+    const fs::path peersDir = realHome() / "Music/HVDA/Peers";
+    const fs::path logFile = realHome() / "Music/HVDA/Logs/peers.log";
+    std::set<std::string> before;
+    std::error_code ec;
+    for (fs::directory_iterator it(peersDir, ec), end; !ec && it != end; it.increment(ec))
+        before.insert(it->path().filename().string());
+
+    AudioUnit u[2] = {nullptr, nullptr};
+    for (auto& unit : u)
+        if (openUnit(comp, unit) != 0)
+            return 1;
+
+    const int64_t total = static_cast<int64_t>(2.0 * kRate);
+    for (int64_t pos = 0; pos < total; pos += kBlock)
+        for (auto unit : u)
+            if (OSStatus st = renderBlock(unit, pos, true); st != noErr)
+                return fail("render", st);
+    for (int k = 0; k < 4; ++k)
+        for (auto unit : u)
+            renderBlock(unit, total + k * kBlock, false);
+    std::this_thread::sleep_for(std::chrono::seconds(5)); // a few heartbeats (1 s) + peer scans
+
+    // Which heartbeat files are ours: the ones that appeared while both instances lived.
+    struct Seen
+    {
+        std::string id, track, capture;
+        long pid = 0;
+    };
+    std::vector<Seen> mine;
+    for (fs::directory_iterator it(peersDir, ec), end; !ec && it != end; it.increment(ec))
+    {
+        const std::string name = it->path().filename().string();
+        if (it->path().extension() != ".json" || before.count(name) != 0)
+            continue;
+        const std::string doc = readText(it->path());
+        mine.push_back({jsonString(doc, "instanceId"), jsonString(doc, "trackName"), jsonString(doc, "capturePath"),
+                        static_cast<long>(jsonNumber(doc, "pid"))});
+    }
+    std::printf("heartbeat files from the two instances: %zu (in %s)\n", mine.size(), peersDir.c_str());
+
+    // The last peers.log line each of them wrote.
+    const std::string log = readText(logFile);
+    int countedBoth = 0;
+    for (const auto& m : mine)
+    {
+        std::string last;
+        size_t from = 0;
+        const std::string tag = " inst=" + m.id + " pid=";
+        for (size_t nl; (nl = log.find('\n', from)) != std::string::npos; from = nl + 1)
+        {
+            const std::string line = log.substr(from, nl - from);
+            const auto at = line.find(tag);
+            if (at != std::string::npos && at < 32)
+                last = line;
+        }
+        int peers = 0;
+        if (const auto at = last.find(" peers="); at != std::string::npos)
+            peers = std::atoi(last.c_str() + at + 7);
+        std::printf("instance %s pid %ld: sees %d peers\n  %s\n", m.id.c_str(), m.pid, peers, last.empty() ? "(no log line)" : last.c_str());
+        countedBoth += peers >= 2 ? 1 : 0;
+    }
+    if (mine.size() == 2)
+        std::printf("pids: %ld and %ld -> %s\n", mine[0].pid, mine[1].pid, mine[0].pid == mine[1].pid ? "SAME process" : "DIFFERENT processes");
+
+    // Our test captures (read the session keys from the instances' state).
+    std::vector<fs::path> dirs;
+    for (auto unit : u)
+    {
+        CFPropertyListRef classInfo = nullptr;
+        UInt32 size = sizeof classInfo;
+        if (AudioUnitGetProperty(unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &classInfo, &size) == noErr && classInfo)
+        {
+            auto data = static_cast<CFDataRef>(CFDictionaryGetValue(static_cast<CFDictionaryRef>(classInfo), CFSTR("jucePluginState")));
+            if (data != nullptr && CFGetTypeID(data) == CFDataGetTypeID() && CFDataGetLength(data) >= 40)
+                dirs.push_back(realHome() / "Music/HVDA/Captures" / hex(CFDataGetBytePtr(data) + 24, 16));
+            CFRelease(classInfo);
+        }
+    }
+    for (auto unit : u)
+    {
+        AudioUnitUninitialize(unit);
+        AudioComponentInstanceDispose(unit);
+    }
+    for (const auto& d : dirs)
+        fs::remove_all(d, ec);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    size_t left = 0;
+    for (const auto& m : mine)
+        left += fs::exists(peersDir / (m.id + ".json"), ec) ? 1 : 0;
+    std::printf("heartbeat files left after dispose: %zu\n", left);
+
+    if (mine.size() != 2)
+        return fail("expected exactly two new heartbeat files");
+    if (countedBoth != 2)
+        return fail("an instance did not see both peers (see the log lines above)");
+    if (left != 0)
+        return fail("heartbeat files were not deleted on destruction");
+    std::printf("PASS\n");
+    return 0;
+}
+} // namespace
+
+int main(int argc0, char** argv0)
+{
+    bool peersMode = false;
+    int argc = 0;
+    char* argv[8] = {};
+    for (int i = 0; i < argc0 && argc < 8; ++i)
+    {
+        if (std::strcmp(argv0[i], "--peers") == 0)
+            peersMode = true;
+        else
+            argv[argc++] = argv0[i];
+    }
+    AudioComponentDescription desc{};
+    desc.componentType = fourcc(argc > 3 ? argv[1] : "aufx");
+    desc.componentSubType = fourcc(argc > 3 ? argv[2] : "Hvlg");
+    desc.componentManufacturer = fourcc(argc > 3 ? argv[3] : "Hvda");
+    AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+    if (comp == nullptr)
+    {
+        std::fprintf(stderr, "SKIP: component not installed\n");
+        return 77;
+    }
+    if (peersMode)
+        return runPeers(comp);
+
+    AudioUnit unit = nullptr;
+    OSStatus st = noErr;
+    if (openUnit(comp, unit) != 0)
+        return 1;
 
     // Play 2 s with a running transport (realtime-ish pacing is not needed: the FIFO holds seconds).
     std::vector<float> l(kBlock), r(kBlock);

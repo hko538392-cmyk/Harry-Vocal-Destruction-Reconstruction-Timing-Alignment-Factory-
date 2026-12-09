@@ -18,7 +18,7 @@ class HvdaLogicProcessor;
 /// HVDA Editor for Logic's window: the shared Workspace (Stack lanes + Pitch piano roll) over the capture
 /// engine. It shows "Play the track once to load it" until the first capture, then per-span progress and
 /// the notes as they are analysed. There is no record / capture / transfer control.
-class HvdaLogicEditor : public juce::AudioProcessorEditor
+class HvdaLogicEditor : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     explicit HvdaLogicEditor(HvdaLogicProcessor& p);
@@ -28,6 +28,10 @@ public:
     void resized() override;
 
 private:
+    void timerCallback() override;
+
+    HvdaLogicProcessor& proc_;
+    juce::Label peerStatus_; // peer discovery probe result
     std::unique_ptr<hvda::ui::CaptureBackend> backend_;
     std::unique_ptr<hvda::ui::Workspace> workspace_;
 

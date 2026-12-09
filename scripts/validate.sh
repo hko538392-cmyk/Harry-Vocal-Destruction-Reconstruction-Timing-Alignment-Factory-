@@ -107,6 +107,15 @@ else
     77) record "auhost out-of-process" SKIP "component not registered" ;;
     *) record "auhost out-of-process" FAIL "see $log" ;;
   esac
+  # Peer discovery probe: two instances out of process must each see two peers.
+  log="$LOG_DIR/auhost-peers.log"
+  perl -e 'alarm shift; exec @ARGV' 180 "$AUHOST" --peers aufx Hvlg Hvda >"$log" 2>&1
+  rc=$?
+  case $rc in
+    0) record "auhost two instances (peers)" PASS "each instance saw both peers" ;;
+    77) record "auhost two instances (peers)" SKIP "component not registered" ;;
+    *) record "auhost two instances (peers)" FAIL "see $log" ;;
+  esac
 fi
 
 # ---- Steinberg validator ----

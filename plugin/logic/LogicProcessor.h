@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include <hvda/plugin/CaptureEngine.h>
+#include <hvda/plugin/PeerRegistry.h>
 
 #include <memory>
 
@@ -50,12 +51,18 @@ public:
     void getStateInformation(juce::MemoryBlock& dest) override;
     void setStateInformation(const void* data, int size) override;
 
+    /// The host told us the track's name / colour (message thread): kept for the peer heartbeat.
+    void updateTrackProperties(const TrackProperties& properties) override;
+
     CaptureEngine& engine() noexcept { return *engine_; }
+    /// Peer discovery probe: "Peers: 2 (same process 2, other process 0): Lead Vox [45.2 s], Dbl L [44.9 s]".
+    juce::String peerSummary() const;
 
 private:
     void timerCallback() override;
 
     std::unique_ptr<CaptureEngine> engine_;
+    std::unique_ptr<PeerRegistry> peers_; // message thread only: never touched by processBlock
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(HvdaLogicProcessor)
 };
