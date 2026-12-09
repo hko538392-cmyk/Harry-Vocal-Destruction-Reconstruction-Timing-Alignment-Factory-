@@ -404,10 +404,24 @@ int main(int argc0, char** argv0)
     const auto* bytes = CFDataGetBytePtr(data);
     const CFIndex n = CFDataGetLength(data);
     std::printf("state: %ld bytes\n", static_cast<long>(n));
+    // The plug-in wraps the engine blob with its sync settings: "HVDP" | version u8 | engine size u32 | engine | ...
+    // (a state saved before that is the bare engine blob). The checks below are on the engine blob.
+    const auto* engine = bytes;
+    CFIndex engineSize = n;
+    if (n >= 9 && std::memcmp(bytes, "HVDP", 4) == 0)
+    {
+        const uint32_t es = static_cast<uint32_t>(bytes[5]) | static_cast<uint32_t>(bytes[6]) << 8 | static_cast<uint32_t>(bytes[7]) << 16
+                            | static_cast<uint32_t>(bytes[8]) << 24;
+        if (es > static_cast<uint64_t>(n) - 9)
+            return fail("state wrapper is truncated");
+        engine = bytes + 9;
+        engineSize = static_cast<CFIndex>(es);
+        std::printf("state wrapper: engine blob %ld bytes\n", static_cast<long>(engineSize));
+    }
     // StateCodec: "HVDA" | schema u32 | len u64 | payload (revision u64 | sessionKey 16 bytes | ...)
-    if (n < 40 || std::memcmp(bytes, "HVDA", 4) != 0)
+    if (engineSize < 40 || std::memcmp(engine, "HVDA", 4) != 0)
         return fail("state is not an HVDA blob");
-    const std::string key = hex(bytes + 24, 16);
+    const std::string key = hex(engine + 24, 16);
     const passwd* pw = getpwuid(getuid());
     const std::filesystem::path dir = std::filesystem::path(pw ? pw->pw_dir : "/") / "Music/HVDA/Captures" / key;
     const auto wav = dir / "capture.wav";
