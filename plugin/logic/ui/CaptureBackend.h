@@ -7,6 +7,8 @@
 
 #include <juce_core/juce_core.h>
 
+#include <atomic>
+
 // HVDA Editor for Logic: the shared Workspace over the capture engine (the non-ARA counterpart of
 // AraEditorBackend in plugin/editor/EditorView.cpp). JUCE GUI only (no plug-in wrapper), so
 // tests/plugin/workspace_test.cpp drives it headless with a real CaptureEngine.
@@ -26,10 +28,15 @@ juce::String formatTimelinePosition(int64_t samples, double sampleRate);
 class CaptureBackend : public WorkspaceBackend
 {
 public:
-    explicit CaptureBackend(plugin::CaptureEngine& engine, juce::String trackName = "Captured track");
+    static constexpr const char* kUnnamedTrack = "Captured track";
+
+    explicit CaptureBackend(plugin::CaptureEngine& engine, const juce::String& trackName = {});
     ~CaptureBackend() override;
 
-    uint64_t generation() const noexcept override { return engine_.generation(); }
+    /// Message thread: the host's name for the track (empty: the host never told us).
+    void setTrackName(const juce::String& name);
+
+    uint64_t generation() const noexcept override { return engine_.generation() + nameChanges_.load(); }
     std::vector<TrackSnapshot> tracks() override;
 
     bool applyNoteEdit(const TrackId&, const NoteEdit&) override;
@@ -51,10 +58,12 @@ public:
     }
 
     juce::String statusLine() override;
+    bool statusIsWarning() override;
 
 private:
     plugin::CaptureEngine& engine_;
     juce::String name_;
+    std::atomic<uint64_t> nameChanges_{0};
     plugin::MixSession mix_;
     bool auditionSetByUs_ = false;
 };

@@ -89,9 +89,18 @@ juce::String captureStatusLine(const plugin::CaptureStatus& st, bool recoveryAva
     return parts.joinIntoString("  |  ");
 }
 
-CaptureBackend::CaptureBackend(plugin::CaptureEngine& engine, juce::String trackName)
-    : engine_(engine), name_(std::move(trackName)), mix_(engine.core())
+CaptureBackend::CaptureBackend(plugin::CaptureEngine& engine, const juce::String& trackName)
+    : engine_(engine), name_(trackName.isEmpty() ? juce::String(kUnnamedTrack) : trackName), mix_(engine.core())
 {
+}
+
+void CaptureBackend::setTrackName(const juce::String& name)
+{
+    const juce::String next = name.isEmpty() ? juce::String(kUnnamedTrack) : name;
+    if (next == name_)
+        return;
+    name_ = next;
+    nameChanges_.fetch_add(1);
 }
 
 CaptureBackend::~CaptureBackend()
@@ -142,6 +151,13 @@ bool CaptureBackend::applyNoteEdit(const TrackId& id, const NoteEdit& e)
     op.range = e.anchor;
     op.payload = encodeSetNote(e);
     return engine_.core().applyEdit(id, std::move(op)) != 0;
+}
+
+bool CaptureBackend::statusIsWarning()
+{
+    const plugin::CaptureStatus st = engine_.status();
+    return st.rateMismatch || st.storeFailed || st.filesMissing || st.outOfRange || st.analysis == plugin::AnalysisState::Failed
+           || engine_.core().offlineRenderFailures() != 0;
 }
 
 juce::String CaptureBackend::statusLine()

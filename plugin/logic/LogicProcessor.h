@@ -51,8 +51,11 @@ public:
     void getStateInformation(juce::MemoryBlock& dest) override;
     void setStateInformation(const void* data, int size) override;
 
-    /// The host told us the track's name / colour (message thread): kept for the peer heartbeat.
+    /// The host told us the track's name / colour: shown in the editor and kept for the peer heartbeat.
+    /// Not part of the saved state (the host says it again on every load).
     void updateTrackProperties(const TrackProperties& properties) override;
+    /// The host's name for the track; empty until it tells us. Any non-audio thread.
+    juce::String trackName() const;
 
     CaptureEngine& engine() noexcept { return *engine_; }
     /// Peer discovery probe: "Peers: 2 (same process 2, other process 0): Lead Vox [45.2 s], Dbl L [44.9 s]".
@@ -63,6 +66,8 @@ private:
 
     std::unique_ptr<CaptureEngine> engine_;
     std::unique_ptr<PeerRegistry> peers_; // message thread only: never touched by processBlock
+    juce::CriticalSection trackNameLock_;
+    juce::String trackName_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(HvdaLogicProcessor)
 };

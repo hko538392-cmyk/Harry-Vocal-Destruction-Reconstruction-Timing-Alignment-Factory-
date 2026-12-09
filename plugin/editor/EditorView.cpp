@@ -122,6 +122,8 @@ public:
         auditionSetByUs_ = on;
     }
 
+    bool statusIsWarning() override { return core_->offlineRenderFailures() != 0; }
+
     juce::String statusLine() override
     {
         juce::StringArray parts;
@@ -251,7 +253,7 @@ void HvdaEditorComponent::paint(juce::Graphics& g)
     auto area = getLocalBounds().reduced(24);
     g.setColour(hvda::ui::Theme::accent);
     g.setFont(hvda::ui::Theme::font(hvda::ui::Theme::FontRole::Title));
-    g.drawText("HVDA Editor", area.removeFromTop(28), juce::Justification::centredLeft);
+    g.drawText("HVDA EDITOR", area.removeFromTop(32), juce::Justification::centredLeft);
     g.setColour(hvda::ui::Theme::textDim);
     g.setFont(hvda::ui::Theme::font(hvda::ui::Theme::FontRole::Body));
     if (!isARAEditorView())

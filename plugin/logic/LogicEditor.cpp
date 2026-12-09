@@ -10,14 +10,11 @@ namespace hvda::plugin
 {
 HvdaLogicEditor::HvdaLogicEditor(HvdaLogicProcessor& p) : juce::AudioProcessorEditor(&p), proc_(p)
 {
-    backend_ = std::make_unique<hvda::ui::CaptureBackend>(p.engine());
+    backend_ = std::make_unique<hvda::ui::CaptureBackend>(p.engine(), p.trackName());
     workspace_ = std::make_unique<hvda::ui::Workspace>();
     addAndMakeVisible(*workspace_);
     workspace_->setBackend(backend_.get());
-    peerStatus_.setFont(juce::Font(juce::FontOptions(12.0f)));
-    peerStatus_.setColour(juce::Label::textColourId, hvda::ui::Theme::text);
-    peerStatus_.setText(proc_.peerSummary(), juce::dontSendNotification);
-    addAndMakeVisible(peerStatus_);
+    workspace_->setPeerStatus(proc_.peerSummary());
     startTimer(500);
     setResizable(true, false);
     setResizeLimits(900, 560, 3840, 2400);
@@ -38,16 +35,13 @@ void HvdaLogicEditor::paint(juce::Graphics& g)
 
 void HvdaLogicEditor::resized()
 {
-    auto r = getLocalBounds();
-    peerStatus_.setBounds(r.removeFromBottom(20).reduced(6, 0));
     if (workspace_)
-        workspace_->setBounds(r);
+        workspace_->setBounds(getLocalBounds());
 }
 
 void HvdaLogicEditor::timerCallback()
 {
-    const auto text = proc_.peerSummary();
-    if (peerStatus_.getText() != text)
-        peerStatus_.setText(text, juce::dontSendNotification);
+    backend_->setTrackName(proc_.trackName());
+    workspace_->setPeerStatus(proc_.peerSummary());
 }
 } // namespace hvda::plugin
