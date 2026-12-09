@@ -535,3 +535,39 @@ TEST_CASE("doc_controller_access_withdrawn_mid_read: reading stops and resumes o
     auto reader = load(core, "src", audio);
     CHECK(core.sourceStatus("src").state == AnalysisState::Ready);
 }
+
+TEST_CASE("doc_controller_restore_into_one_clone_rerenders_the_takes_sharing_its_edits", "[plugin]")
+{
+    auto audio = phrase(48000.0);
+    const SampleRange vowel{6000, 20000};
+    std::vector<uint8_t> blob;
+    {
+        ControllerCore core({});
+        core.sourceCreated(descFor("src", *audio));
+        core.modificationCreated("mod", "src", std::nullopt);
+        core.modificationCreated("clone", "src", std::string("mod"));
+        core.applyEdit("mod", setNote(vowel, 300.0f));
+        blob = core.store();
+    }
+
+    // Both takes are already loaded and analysed when the host restores only the clone.
+    ControllerCore core({});
+    core.sourceCreated(descFor("src", *audio));
+    auto mod = core.modificationCreated("mod", "src", std::nullopt);
+    core.modificationCreated("clone", "src", std::nullopt);
+    load(core, "src", audio);
+    RestoreMapping map;
+    map.modification = [](const std::string& id) {
+        return id == "clone" ? std::optional<std::string>(id) : std::nullopt;
+    };
+    REQUIRE(core.restore(blob.data(), blob.size(), map).applied);
+    CHECK(core.editSnapshot("mod").noteEdits.size() == 1); // shared with the clone
+
+    REQUIRE(core.waitForRender(*mod, vowel.start, vowel.end, kWait));
+    std::vector<float> out(static_cast<size_t>(vowel.end - vowel.start));
+    REQUIRE(core.readOutputMono("mod", vowel.start, static_cast<int>(out.size()), out.data()));
+    float diff = 0.0f;
+    for (size_t i = 0; i < out.size(); ++i)
+        diff = std::max(diff, std::fabs(out[i] - audio->data[0][static_cast<size_t>(vowel.start) + i]));
+    CHECK(diff > 0.01f); // plays what it shows
+}

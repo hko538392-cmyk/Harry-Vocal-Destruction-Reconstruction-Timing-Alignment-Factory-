@@ -933,7 +933,7 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
             }
         }
         for (const auto& id : restoredMods)
-            refreshModLocked(id, 0, 0, true);
+            refreshGroupLocked(id, 0, 0, true); // takes sharing the edits change with it, restored or not
         rep.applied = true;
         rep.modificationsRestored = restoredMods.size();
         rep.reasons = recoveryReasons_;

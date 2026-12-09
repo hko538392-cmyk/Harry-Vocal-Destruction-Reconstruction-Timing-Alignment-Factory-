@@ -159,6 +159,46 @@ TEST_CASE("docmodel_partial_restore_keeps_live_group_edits")
     REQUIRE(m.editsFor("A").ops().size() == 2); // and A shares them
 }
 
+TEST_CASE("docmodel_reload_keeps_clone_edits_whatever_the_id_order")
+{
+    // On reload the host creates every modification on its own (each with an empty group) and then
+    // restores. The clone "A" sorts before the original "B", whose id names the shared group.
+    DocumentModel m;
+    m.onModificationCreated("B", "src", std::nullopt);
+    m.onModificationCreated("A", "src", std::string("B"));
+    m.onModificationCreated("C", "src", std::string("B"));
+    m.editsFor("B").append(setNote(0, 10, 5));
+    const SessionState saved = m.snapshot();
+
+    DocumentModel n;
+    for (const char* id : {"A", "B", "C"})
+        n.onModificationCreated(id, "src", std::nullopt);
+    n.restore(saved, identity, [](const std::string&) { return true; });
+    for (const char* id : {"A", "B", "C"})
+    {
+        REQUIRE(n.editsFor(id).ops().size() == 1);
+        REQUIRE(n.sharedGroupId(id) == n.sharedGroupId("B"));
+    }
+}
+
+TEST_CASE("docmodel_reload_one_modification_per_restore_keeps_clone_edits")
+{
+    DocumentModel m;
+    m.onModificationCreated("B", "src", std::nullopt);
+    m.onModificationCreated("A", "src", std::string("B"));
+    m.editsFor("B").append(setNote(0, 10, 5));
+    const SessionState saved = m.snapshot();
+
+    DocumentModel n;
+    n.onModificationCreated("A", "src", std::nullopt);
+    n.onModificationCreated("B", "src", std::nullopt);
+    n.restore(saved, identity, [](const std::string& id) { return id == "A"; });
+    n.restore(saved, identity, [](const std::string& id) { return id == "B"; });
+    REQUIRE(n.editsFor("A").ops().size() == 1);
+    REQUIRE(n.editsFor("B").ops().size() == 1);
+    REQUIRE(n.sharedGroupId("A") == n.sharedGroupId("B"));
+}
+
 TEST_CASE("docmodel_partial_restore_group_id_collision")
 {
     // Two documents that both used the group id "grp-X" for unrelated groups.
