@@ -9,8 +9,9 @@ namespace hvda::ui
 {
 namespace
 {
-/// Cap on polygon vertex pairs per waveform (see paintWave).
-constexpr int kMaxWaveColumns = 1200;
+/// Cap on the number of bars of one waveform: a 4K lane gets wider bars, not more of them.
+constexpr int kMaxBars = 560;
+constexpr float kMinBarPitch = 2.4f;
 } // namespace
 
 LaneView::LaneView(Workspace& w, size_t index) : ws_(w), index_(index)
@@ -58,46 +59,34 @@ void LaneView::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelD
     ws_.wheel(e, w, false);
 }
 
-/// Fills the min/max envelope of `p` over pixel columns [xa, xb) of `area` as one closed polygon: the max
-/// envelope left to right, the min envelope back. Quartz fills it in time proportional to its vertex
-/// count (a 3800-column polygon costs ~5 ms at 3840 px; 1-px rectangle lists and lane-sized bitmaps were
-/// 2-10x slower), so columns are merged into steps of `step` pixels once the span is wider than
-/// kMaxWaveColumns; each step still covers every sample of its pixels, so peaks are kept.
-static void fillEnvelope(juce::Graphics& g, const PeakPyramid& p, const TimeAxis& tm, int64_t off, int xa, int xb, float mid, float half,
-                         float gain, juce::Colour c, int step)
+/// The waveform as slim bars over source samples [from, to). Bar edges are fixed in source time, so the
+/// bars do not shimmer while the view scrolls; every sample of a bar's span counts, so peaks are kept.
+static void fillBars(juce::Graphics& g, const PeakPyramid& p, const TimeAxis& tm, int64_t off, int64_t from, int64_t to, float mid,
+                     float half, float gain, juce::Colour c)
 {
-    const double spp = tm.samplesPerPixel();
-    juce::Path path;
-    std::vector<float> bot;
-    bot.reserve(static_cast<size_t>((xb - xa) / step + 2) * 2);
-    bool started = false;
-    for (int x = xa; x < xb; x += step)
-    {
-        const int64_t s0 = tm.xToSample(x) - off;
-        const int64_t s1 = std::max<int64_t>(s0 + 1, tm.xToSample(std::min(x + step, xb)) - off);
-        float mn = 0.0f, mx = 0.0f;
-        if (!p.minmax(s0, s1, mn, mx, spp))
-            continue;
-        const float cx = static_cast<float>(x) + 0.5f * static_cast<float>(std::min(step, xb - x));
-        const float yT = mid - std::clamp(mx * gain, -1.0f, 1.0f) * half;
-        const float yB = std::max(mid - std::clamp(mn * gain, -1.0f, 1.0f) * half, yT + 1.0f);
-        if (!started)
-        {
-            path.startNewSubPath(cx, yT);
-            started = true;
-        }
-        else
-            path.lineTo(cx, yT);
-        bot.push_back(cx);
-        bot.push_back(yB);
-    }
-    if (!started)
-        return;
-    for (size_t i = bot.size(); i >= 2; i -= 2)
-        path.lineTo(bot[i - 2], bot[i - 1]);
-    path.closeSubPath();
+    const float pitch = std::max(kMinBarPitch, static_cast<float>((tm.x1 - tm.x0) / kMaxBars));
+    const double bin = std::max(1.0, pitch * tm.samplesPerPixel());
+    const auto first = static_cast<int64_t>(std::floor(static_cast<double>(std::max(from, tm.viewStart - off)) / bin));
+    const int64_t end = std::min(to, tm.viewEnd - off);
+    // whole device pixels: crisp edges, and filled many times faster than antialiased ones
+    const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+    const auto snap = [scale](float v) { return std::round(v * scale) / scale; };
+    const float barW = std::max(1.0f / scale, snap(pitch * 0.66f));
     g.setColour(c);
-    g.fillPath(path);
+    for (int64_t k = first; static_cast<double>(k) * bin < static_cast<double>(end); ++k)
+    {
+        const auto s0 = static_cast<int64_t>(std::llround(static_cast<double>(k) * bin));
+        const int64_t s1 = std::max<int64_t>(s0 + 1, static_cast<int64_t>(std::llround(static_cast<double>(k + 1) * bin)));
+        float mn = 0.0f, mx = 0.0f;
+        if (!p.minmax(s0, s1, mn, mx, bin))
+            continue;
+        const float x = static_cast<float>(tm.sampleToX(s0 + off));
+        const float top = mid - std::clamp(mx * gain, 0.0f, 1.0f) * half - 0.6f;
+        const float bottom = mid - std::clamp(mn * gain, -1.0f, 0.0f) * half + 0.6f;
+        const float y0 = snap(top);
+        // one fill per bar: Quartz blits an aligned rectangle directly, but rasterises a list as one shape
+        g.fillRect(juce::Rectangle<float>(snap(x), y0, barW, std::max(1.0f, snap(bottom) - y0)));
+    }
 }
 
 void LaneView::paintWave(juce::Graphics& g, const TrackModel& t, const PeakPyramid& p, juce::Rectangle<int> area, juce::Colour c,
@@ -105,24 +94,14 @@ void LaneView::paintWave(juce::Graphics& g, const TrackModel& t, const PeakPyram
 {
     const TimeAxis tm = ws_.timeMap();
     const int64_t off = t.snap.timelineOffset;
-    const int xa = std::max(static_cast<int>(tm.x0), static_cast<int>(std::floor(tm.sampleToX(off))));
-    const int xb = std::min(area.getRight(), static_cast<int>(std::ceil(tm.sampleToX(off + t.snap.length))));
-    if (xb <= xa)
-        return;
     const float mid = static_cast<float>(area.getCentreY());
-    const float half = static_cast<float>(area.getHeight()) * 0.5f - 3.0f;
-    const int step = std::max(1, (xb - xa + kMaxWaveColumns - 1) / kMaxWaveColumns);
-    fillEnvelope(g, p, tm, off, xa, xb, mid, half, gain, c, step);
+    const float half = static_cast<float>(area.getHeight()) * 0.5f - 5.0f;
+    fillBars(g, p, tm, off, 0, t.snap.length, mid, half, gain, c);
     if (over == nullptr)
         return;
     // The processed audio differs from the original only inside edited notes: overlay just those spans.
     for (const NoteEdit& e : t.snap.noteEdits)
-    {
-        const int ea = std::max(xa, static_cast<int>(std::floor(tm.sampleToX(e.anchor.start + off))));
-        const int eb = std::min(xb, static_cast<int>(std::ceil(tm.sampleToX(e.anchor.end + off))));
-        if (eb > ea)
-            fillEnvelope(g, *over, tm, off, ea, eb, mid, half, gain, overColour, std::max(1, (eb - ea + kMaxWaveColumns - 1) / kMaxWaveColumns));
-    }
+        fillBars(g, *over, tm, off, e.anchor.start, std::min(e.anchor.end, t.snap.length), mid, half, gain, overColour);
 }
 
 void LaneView::paintEdits(juce::Graphics& g, const TrackModel& t, juce::Rectangle<int> area) const
@@ -143,16 +122,19 @@ void LaneView::paintEdits(juce::Graphics& g, const TrackModel& t, juce::Rectangl
         // A bar on top and hairline sides, not a translucent fill of the whole span: the processed waveform
         // is drawn in the edited colour inside it, and a full-height blend costs more than the waveform.
         g.setColour(Theme::edited.withAlpha(0.9f));
-        g.fillRect(r.withHeight(3.0f));
+        g.fillRect(r.withHeight(2.0f));
         g.setColour(Theme::edited.withAlpha(0.5f));
         g.fillRect(r.withWidth(1.0f));
         g.fillRect(r.withX(r.getRight() - 1.0f).withWidth(1.0f));
         if (r.getWidth() > 44.0f && e.pitchCents != 0.0f)
         {
+            const auto tag = juce::Rectangle<float>(r.getX() + 2.0f, r.getY() + 3.0f, 38.0f, 12.0f);
+            g.setColour(Theme::screen);
+            g.fillRoundedRectangle(tag, 2.0f);
             g.setColour(Theme::edited);
-            g.setFont(Theme::font(Theme::FontRole::Label));
-            g.drawText((e.pitchCents > 0 ? "+" : "") + juce::String(juce::roundToInt(e.pitchCents)) + "c", r.withTrimmedTop(3.0f),
-                       juce::Justification::topLeft, false);
+            g.setFont(Theme::din(10.0f));
+            g.drawText((e.pitchCents > 0 ? "+" : "") + juce::String(juce::roundToInt(e.pitchCents)) + "c", tag,
+                       juce::Justification::centred, false);
         }
     }
 }
@@ -160,23 +142,16 @@ void LaneView::paintEdits(juce::Graphics& g, const TrackModel& t, juce::Rectangl
 void LaneView::paint(juce::Graphics& g)
 {
     const TrackModel* t = model();
-    g.fillAll(index_ % 2 == 0 ? Theme::lane : Theme::laneAlt);
+    const bool selected = t != nullptr && ws_.selectedTrack() == t->snap.id;
+    const juce::Colour laneBg = selected ? Theme::laneSelected : index_ % 2 == 0 ? Theme::lane : Theme::laneAlt;
+    g.fillAll(laneBg);
     if (t == nullptr)
         return;
     const TimeAxis tm = ws_.timeMap();
     g.setColour(Theme::hairline);
-    g.drawHorizontalLine(getHeight() - 1, 0.0f, static_cast<float>(getWidth()));
+    g.fillRect(0, getHeight() - 1, getWidth(), 1);
 
-    // timeline extent of the take: dim outside
-    const float xs = static_cast<float>(tm.sampleToX(t->snap.timelineOffset));
-    const float xe = static_cast<float>(tm.sampleToX(t->snap.timelineOffset + t->snap.length));
-    g.setColour(Theme::bg.withAlpha(0.5f));
-    if (xs > tm.x0)
-        g.fillRect(static_cast<float>(tm.x0), 0.0f, std::min(xs, static_cast<float>(tm.x1)) - static_cast<float>(tm.x0), static_cast<float>(getHeight()));
-    if (xe < tm.x1)
-        g.fillRect(std::max(xe, static_cast<float>(tm.x0)), 0.0f, static_cast<float>(tm.x1) - std::max(xe, static_cast<float>(tm.x0)), static_cast<float>(getHeight()));
-
-    const auto content = juce::Rectangle<int>(Workspace::kGutter, 0, getWidth() - Workspace::kGutter, getHeight() - 1);
+    const auto content = juce::Rectangle<int>(Workspace::kGutter, 0, std::max(0, static_cast<int>(tm.x1) - Workspace::kGutter), getHeight() - 1);
     const bool expanded = t->expanded;
     const juce::Rectangle<int> orig = expanded ? content.withHeight(content.getHeight() / 2) : content;
     const juce::Rectangle<int> outA = expanded ? content.withTrimmedTop(content.getHeight() / 2) : content;
@@ -191,19 +166,9 @@ void LaneView::paint(juce::Graphics& g)
         const bool running = t->snap.state == S::Reading || t->snap.state == S::Analysing;
         if (running)
             msg << " " << juce::roundToInt(t->snap.progress * 100.0f) << "%";
-        g.setColour(Theme::textDim);
-        g.setFont(Theme::font(Theme::FontRole::Body));
-        g.drawText(msg, content.withTrimmedBottom(content.getHeight() / 2), juce::Justification::centredBottom, false);
-        if (running)
-        {
-            const float bw = std::min(280.0f, content.getWidth() * 0.5f);
-            const float bx = static_cast<float>(content.getCentreX()) - bw * 0.5f;
-            const float by = static_cast<float>(content.getCentreY()) + 8.0f;
-            g.setColour(Theme::hairline);
-            g.fillRoundedRectangle(bx, by, bw, 4.0f, 2.0f);
-            g.setColour(t->colour);
-            g.fillRoundedRectangle(bx, by, bw * std::clamp(t->snap.progress, 0.0f, 1.0f), 4.0f, 2.0f);
-        }
+        g.setColour(t->snap.state == S::Failed ? Theme::warn : Theme::textDim);
+        g.setFont(Theme::din(12.0f));
+        g.drawText(msg, content, juce::Justification::centred, false);
         return;
     }
 
@@ -218,49 +183,31 @@ void LaneView::paint(juce::Graphics& g)
     // collapsed + edited: the processed audio lies over the original so edits are visible without expanding
     // Waveforms are painted in opaque colours (pre-composited on the lane): Quartz fills solid spans several
     // times faster than it blends translucent ones, and the lane is mostly waveform.
-    const juce::Colour laneBg = index_ % 2 == 0 ? Theme::lane : Theme::laneAlt;
-    paintWave(g, *t, *t->view->original, orig, laneBg.overlaidWith(t->colour.withAlpha(expanded ? 0.55f : 0.8f)), gain,
-              showOver ? t->output.get() : nullptr, laneBg.overlaidWith(Theme::edited.withAlpha(0.7f)));
+    paintWave(g, *t, *t->view->original, orig, laneBg.overlaidWith(t->colour.withAlpha(expanded ? 0.55f : 1.0f)), gain,
+              showOver ? t->output.get() : nullptr, laneBg.overlaidWith(Theme::edited.withAlpha(0.85f)));
     if (expanded)
     {
         g.setColour(Theme::hairline);
-        g.drawHorizontalLine(outA.getY(), static_cast<float>(content.getX()), static_cast<float>(content.getRight()));
+        g.fillRect(content.getX(), outA.getY(), content.getWidth(), 1);
         const auto& out = t->output ? t->output : t->view->original;
-        paintWave(g, *t, *out, outA, laneBg.overlaidWith(t->colour.withAlpha(0.85f)), gain, nullptr, juce::Colour());
+        paintWave(g, *t, *out, outA, t->colour, gain, nullptr, juce::Colour());
     }
     paintEdits(g, *t, content);
-
-    // notes strip
-    const auto& notes = t->view->notes;
-    const int64_t off = t->snap.timelineOffset;
-    const int64_t v0 = tm.xToSample(tm.x0) - off, v1 = tm.xToSample(tm.x1) - off;
-    auto it = std::lower_bound(notes.begin(), notes.end(), v0, [](const NoteView& n, int64_t v) { return n.range.end < v; });
-    g.setColour(t->colour.withAlpha(0.9f));
-    for (; it != notes.end() && it->range.start <= v1; ++it)
-    {
-        const float x0 = static_cast<float>(tm.sampleToX(it->range.start + off));
-        const float x1 = static_cast<float>(tm.sampleToX(it->range.end + off));
-        g.fillRect(x0, static_cast<float>(orig.getBottom() - 4), std::max(1.0f, x1 - x0 - 1.0f), 3.0f);
-    }
     g.restoreState();
 
-    // gutter labels
-    g.setFont(Theme::font(Theme::FontRole::Label));
-    g.setColour(Theme::textFaint);
+    g.setFont(Theme::din(10.0f));
+    g.setColour(Theme::textDim);
     if (expanded)
     {
-        g.drawText("ORIGINAL", 6, orig.getY() + 4, Workspace::kGutter - 8, 12, juce::Justification::centredLeft, false);
-        g.drawText("OUTPUT", 6, outA.getY() + 4, Workspace::kGutter - 8, 12, juce::Justification::centredLeft, false);
+        g.drawText("ORIGINAL", content.getX() + 2, orig.getY() + 3, 60, 12, juce::Justification::centredLeft, false);
+        g.drawText("OUTPUT", content.getX() + 2, outA.getY() + 3, 60, 12, juce::Justification::centredLeft, false);
     }
-    else
-        g.drawText(t->output && t->output != t->view->original && !t->snap.noteEdits.empty() ? "EDITED" : "", 6, 4,
-                   Workspace::kGutter - 8, 12, juce::Justification::centredLeft, false);
 
     const auto& tl = ws_.timeline();
     if (tl.cursor >= tl.viewStart && tl.cursor <= tl.viewEnd)
     {
-        g.setColour(Theme::accent.withAlpha(0.9f));
-        g.drawVerticalLine(juce::roundToInt(static_cast<float>(tm.sampleToX(tl.cursor))), 0.0f, static_cast<float>(getHeight()));
+        g.setColour(Theme::text.withAlpha(0.85f));
+        g.fillRect(static_cast<float>(tm.sampleToX(tl.cursor)) - 0.7f, 0.0f, 1.4f, static_cast<float>(getHeight()));
     }
 }
 } // namespace hvda::ui

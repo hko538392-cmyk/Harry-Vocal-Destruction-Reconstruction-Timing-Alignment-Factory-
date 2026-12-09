@@ -41,12 +41,16 @@ if(TARGET hvda_ui_juce)
   target_link_libraries(hvda_ui_tests PRIVATE hvda_ui_juce hvda_logic_ui hvda_test_support Catch2::Catch2WithMain)
   add_executable(hvda_ui_perf plugin/workspace_perf.cpp)
   target_link_libraries(hvda_ui_perf PRIVATE hvda_ui_juce hvda_test_support)
-  # the tests / harness pump the message loop themselves
+  add_executable(hvda_ui_render plugin/workspace_render.cpp) # editor screenshots for design review
+  target_link_libraries(hvda_ui_render PRIVATE hvda_ui_juce hvda_test_support)
+  target_compile_definitions(hvda_ui_render PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+  # the tests / harnesses pump the message loop themselves
   target_compile_definitions(hvda_ui_tests PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
   target_compile_definitions(hvda_ui_perf PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(hvda_ui_tests PRIVATE -Wall -Wextra)
     target_compile_options(hvda_ui_perf PRIVATE -Wall -Wextra)
+    target_compile_options(hvda_ui_render PRIVATE -Wall -Wextra)
   endif()
 endif()
 

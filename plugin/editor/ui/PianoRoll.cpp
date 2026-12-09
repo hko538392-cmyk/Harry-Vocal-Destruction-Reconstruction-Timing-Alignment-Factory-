@@ -37,10 +37,15 @@ void PianoRoll::refit()
     const TrackModel* t = ws_.find(ws_.focusedTrack());
     if (t == nullptr || !t->view || t->view->notes.empty())
         return;
-    const float lo = std::floor((t->view->minCents - 300.0f) / 100.0f) * 100.0f;
-    const float hi = std::ceil((t->view->maxCents + 300.0f) / 100.0f) * 100.0f;
-    low_ = lo;
-    high_ = std::max(hi, lo + 1500.0f);
+    float lo = std::floor((t->view->minCents - 200.0f) / 100.0f) * 100.0f;
+    float hi = std::ceil((t->view->maxCents + 200.0f) / 100.0f) * 100.0f;
+    if (hi - lo < 900.0f) // a narrow melody sits in the middle of at least this span
+    {
+        lo -= std::floor((900.0f - (hi - lo)) / 200.0f) * 100.0f;
+        hi = lo + 900.0f;
+    }
+    low_ = lo - 50.0f;
+    high_ = hi + 50.0f;
     repaint();
 }
 
@@ -66,10 +71,7 @@ int PianoRoll::noteAt(juce::Point<float> p) const
         const NoteView& n = notes[i];
         const float off = (drag_.note == static_cast<int>(i)) ? drag_.baseOffset + drag_.deltaCents : t->editedCentsOffset(n.range);
         auto g = blobGeometry(n, off, tm, t->snap.timelineOffset, ax, t->view->refRms);
-        auto r = g.bounds;
-        if (r.getHeight() < 8.0f)
-            r = r.withSizeKeepingCentre(r.getWidth(), 8.0f);
-        if (r.expanded(1.0f).contains(p))
+        if (blobBodyBounds(g).expanded(1.0f).contains(p))
             return static_cast<int>(i);
     }
     return -1;
@@ -151,10 +153,11 @@ void PianoRoll::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheel
 
 void PianoRoll::paintScale(juce::Graphics& g, const PitchAxis& ax) const
 {
-    const int g0 = Workspace::kGutter;
     const int midiLo = static_cast<int>(std::floor(69.0 + ax.lowCents / 100.0)) - 1;
     const int midiHi = static_cast<int>(std::ceil(69.0 + ax.highCents / 100.0)) + 1;
     const float semi = ax.semitonePx();
+    const float w = static_cast<float>(getWidth());
+    g.setFont(Theme::din(11.0f));
     for (int m = midiLo; m <= midiHi; ++m)
     {
         const float c = static_cast<float>(m - 69) * 100.0f;
@@ -162,30 +165,17 @@ void PianoRoll::paintScale(juce::Graphics& g, const PitchAxis& ax) const
         if (yBot < 0 || yTop > ax.y1)
             continue;
         const bool black = isBlackKey(m);
-        // time-area row shading
-        g.setColour(black ? Theme::lane.darker(0.25f) : Theme::laneAlt);
-        g.fillRect(static_cast<float>(g0), yTop, static_cast<float>(getWidth() - g0), yBot - yTop);
-        // key
-        g.setColour(black ? juce::Colour(0xff1d2129) : juce::Colour(0xffd9dde6));
-        g.fillRect(0.0f, yTop, static_cast<float>(g0), yBot - yTop);
-        g.setColour(Theme::bg);
-        g.drawHorizontalLine(juce::roundToInt(yBot), 0.0f, static_cast<float>(g0));
+        g.setColour(black ? Theme::rowDark : Theme::rowLight);
+        g.fillRect(0.0f, yTop, w, yBot - yTop);
         const bool isC = ((m % 12) + 12) % 12 == 0;
-        if (isC || semi >= 18.0f)
+        if (isC || (!black && semi >= 12.0f))
         {
-            g.setColour(black ? Theme::textDim : juce::Colour(0xff3a4150));
-            g.setFont(Theme::font(Theme::FontRole::Label));
-            g.drawText(Theme::noteName(c), 4, juce::roundToInt(yTop), g0 - 8, juce::roundToInt(std::max(1.0f, yBot - yTop)),
-                       juce::Justification::centredRight, false);
+            g.setColour(isC ? Theme::textDim : Theme::textFaint);
+            g.drawText(Theme::noteName(c), juce::Rectangle<float>(16.0f, yTop, 40.0f, yBot - yTop), juce::Justification::centredLeft, false);
         }
-        if (isC)
-        {
-            g.setColour(Theme::gridMajor);
-            g.drawHorizontalLine(juce::roundToInt(yBot), static_cast<float>(g0), static_cast<float>(getWidth()));
-        }
+        g.setColour(isC ? Theme::gridMajor : Theme::rowDark.interpolatedWith(Theme::hairline, 0.55f));
+        g.fillRect(0.0f, yBot - 0.5f, w, 1.0f);
     }
-    g.setColour(Theme::hairline);
-    g.drawVerticalLine(g0 - 1, 0.0f, static_cast<float>(getHeight()));
 }
 
 void PianoRoll::paintCurves(juce::Graphics& g, const TrackModel& t, const PitchAxis& ax, const TimeAxis& tm) const
@@ -194,42 +184,56 @@ void PianoRoll::paintCurves(juce::Graphics& g, const TrackModel& t, const PitchA
     const int64_t off = t.snap.timelineOffset;
     const int64_t v0 = tm.xToSample(tm.x0) - off, v1 = tm.xToSample(tm.x1) - off;
     auto nit = std::lower_bound(view.notes.begin(), view.notes.end(), v0, [](const NoteView& n, int64_t v) { return n.range.end < v; });
-    juce::Path path;
+    juce::Path path, sung; // as it will play; and where an edited note was sung
     const int64_t gap = static_cast<int64_t>(view.hop) * 3;
-    for (; nit != view.notes.end() && nit->range.start <= v1; ++nit)
-    {
-        const size_t ni = static_cast<size_t>(nit - view.notes.begin());
-        const float offC = (drag_.note == static_cast<int>(ni)) ? drag_.baseOffset + drag_.deltaCents : t.editedCentsOffset(nit->range);
-        auto cit = std::lower_bound(view.curve.begin(), view.curve.end(), nit->range.start,
+    const auto trace = [&](juce::Path& into, const SampleRange& range, float offC) {
+        auto cit = std::lower_bound(view.curve.begin(), view.curve.end(), range.start,
                                     [](const CurvePoint& p, int64_t v) { return p.pos < v; });
         float lastX = -1e9f;
-        int64_t lastPos = -1;
+        int64_t prevPos = -1; // of the last curve point, drawn or not: a break is a gap in the voicing
         bool open = false;
-        for (; cit != view.curve.end() && cit->pos < nit->range.end; ++cit)
+        for (; cit != view.curve.end() && cit->pos < range.end; ++cit)
         {
+            if (prevPos >= 0 && cit->pos - prevPos > gap)
+                open = false;
+            prevPos = cit->pos;
             const float x = static_cast<float>(tm.sampleToX(cit->pos + off));
-            if (x < tm.x0 - 2.0f || x - lastX < 1.0f)
+            if (x < tm.x0 - 2.0f || (open && x - lastX < 1.0f))
                 continue;
             if (x > tm.x1 + 2.0f)
                 break;
             const float y = ax.centsToY(cit->cents + offC);
-            if (!open || cit->pos - lastPos > gap)
-                path.startNewSubPath(x, y);
+            if (!open)
+                into.startNewSubPath(x, y);
             else
-                path.lineTo(x, y);
+                into.lineTo(x, y);
             open = true;
             lastX = x;
-            lastPos = cit->pos;
         }
+    };
+    for (; nit != view.notes.end() && nit->range.start <= v1; ++nit)
+    {
+        const size_t ni = static_cast<size_t>(nit - view.notes.begin());
+        const float offC = (drag_.note == static_cast<int>(ni)) ? drag_.baseOffset + drag_.deltaCents : t.editedCentsOffset(nit->range);
+        trace(path, nit->range, offC);
+        if (offC != 0.0f)
+            trace(sung, nit->range, 0.0f);
     }
-    g.setColour(juce::Colours::white.withAlpha(0.85f));
-    g.strokePath(path, juce::PathStrokeType(1.3f));
+    if (!sung.isEmpty())
+    {
+        juce::Path dashed;
+        const float dashes[] = {5.0f, 4.0f};
+        juce::PathStrokeType(1.2f).createDashedStroke(dashed, sung, dashes, 2);
+        g.setColour(Theme::textDim);
+        g.fillPath(dashed);
+    }
+    g.setColour(Theme::ok);
+    g.strokePath(path, juce::PathStrokeType(2.0f));
 }
 
 void PianoRoll::paint(juce::Graphics& g)
 {
-    g.fillAll(Theme::lane);
-    const PitchAxis ax = axis();
+    const PitchAxis ax = axis(); // the scale's rows cover the whole component
     paintScale(g, ax);
     const TimeAxis tm = ws_.timeMap();
 
@@ -238,7 +242,7 @@ void PianoRoll::paint(juce::Graphics& g)
         return;
 
     g.saveState();
-    g.reduceClipRegion(Workspace::kGutter, 0, getWidth() - Workspace::kGutter, getHeight());
+    g.reduceClipRegion(Workspace::kGutter, 0, std::max(0, getWidth() - Workspace::kGutter), getHeight());
 
     // siblings, ghosted
     if (ws_.prefs().ghostSiblings)
@@ -251,7 +255,8 @@ void PianoRoll::paint(juce::Graphics& g)
             const auto& notes = s->view->notes;
             auto it = std::lower_bound(notes.begin(), notes.end(), v0, [](const NoteView& n, int64_t v) { return n.range.end < v; });
             for (; it != notes.end() && it->range.start <= v1; ++it)
-                paintBlob(g, blobGeometry(*it, s->editedCentsOffset(it->range), tm, off, ax, s->view->refRms), s->colour, true, false, false);
+                paintBlob(g, blobGeometry(*it, s->editedCentsOffset(it->range), tm, off, ax, s->view->refRms), nullptr, it->range,
+                          s->colour, true, false, false);
         }
 
     if (!focus->view)
@@ -261,7 +266,7 @@ void PianoRoll::paint(juce::Graphics& g)
         if (focus->snap.state == S::Reading || focus->snap.state == S::Analysing)
             msg = "Analysing " + juce::String(juce::roundToInt(focus->snap.progress * 100.0f)) + "%";
         g.setColour(Theme::textDim);
-        g.setFont(Theme::font(Theme::FontRole::Body));
+        g.setFont(Theme::din(13.0f));
         g.drawText(msg, getLocalBounds().withTrimmedLeft(Workspace::kGutter), juce::Justification::centred, false);
         g.restoreState();
         return;
@@ -277,13 +282,13 @@ void PianoRoll::paint(juce::Graphics& g)
         const float offC = dragging ? drag_.baseOffset + drag_.deltaCents : focus->editedCentsOffset(it->range);
         if (offC != 0.0f)
         {
-            // where the note was analysed: a faint outline under the moved blob
-            auto orig = blobGeometry(*it, 0.0f, tm, off, ax, view.refRms);
-            g.setColour(Theme::textFaint);
-            g.drawRoundedRectangle(orig.bounds.withSizeKeepingCentre(orig.bounds.getWidth(), std::max(4.0f, orig.bounds.getHeight())), 4.0f, 1.0f);
+            // where the note was sung: a faint outline under the moved blob
+            const auto orig = blobGeometry(*it, 0.0f, tm, off, ax, view.refRms);
+            paintBlob(g, orig, view.original.get(), it->range, Theme::textDim, true, false, false);
         }
         const bool selected = ws_.selectedNote().has_value() && *ws_.selectedNote() == it->range;
-        paintBlob(g, blobGeometry(*it, offC, tm, off, ax, view.refRms), focus->colour, false, selected, offC != 0.0f);
+        paintBlob(g, blobGeometry(*it, offC, tm, off, ax, view.refRms), view.original.get(), it->range, Theme::noteBody, false, selected,
+                  offC != 0.0f);
     }
     if (ws_.prefs().showPitchCurves)
         paintCurves(g, *focus, ax, tm);
@@ -291,8 +296,8 @@ void PianoRoll::paint(juce::Graphics& g)
     const auto& tl = ws_.timeline();
     if (tl.cursor >= tl.viewStart && tl.cursor <= tl.viewEnd)
     {
-        g.setColour(Theme::accent.withAlpha(0.9f));
-        g.drawVerticalLine(juce::roundToInt(static_cast<float>(tm.sampleToX(tl.cursor))), 0.0f, static_cast<float>(getHeight()));
+        g.setColour(Theme::text.withAlpha(0.85f));
+        g.fillRect(static_cast<float>(tm.sampleToX(tl.cursor)) - 0.7f, 0.0f, 1.4f, static_cast<float>(getHeight()));
     }
     g.restoreState();
 }

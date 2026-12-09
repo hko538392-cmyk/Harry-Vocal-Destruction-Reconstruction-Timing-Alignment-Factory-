@@ -19,8 +19,8 @@ Timeline::Timeline(Workspace& w) : ws_(w)
 
 void Timeline::resized()
 {
-    zoomOut_.setBounds(6, 4, 22, getHeight() - 8);
-    zoomIn_.setBounds(30, 4, 22, getHeight() - 8);
+    zoomOut_.setBounds(14, 3, 24, getHeight() - 6);
+    zoomIn_.setBounds(42, 3, 24, getHeight() - 6);
 }
 
 double Timeline::tickStepSeconds(double seconds, double pixels)
@@ -36,6 +36,7 @@ double Timeline::tickStepSeconds(double seconds, double pixels)
 
 juce::String Timeline::formatTime(double sec, double step)
 {
+    sec += 1.0e-6; // tick positions are accumulated floating point: 3.9999999 s is the 0:04 tick
     const int mins = static_cast<int>(std::floor(sec / 60.0));
     const double rem = sec - mins * 60.0;
     if (step >= 1.0)
@@ -48,7 +49,7 @@ void Timeline::paint(juce::Graphics& g)
 {
     g.fillAll(Theme::panel);
     g.setColour(Theme::hairline);
-    g.drawHorizontalLine(getHeight() - 1, 0.0f, static_cast<float>(getWidth()));
+    g.fillRect(0, getHeight() - 1, getWidth(), 1);
 
     const TimeAxis tm = ws_.timeMap();
     const double sr = ws_.tracks().empty() ? 48000.0 : ws_.tracks().front()->snap.sampleRate;
@@ -57,9 +58,9 @@ void Timeline::paint(juce::Graphics& g)
     const double t0 = static_cast<double>(ws_.timeline().viewStart) / sr;
     const double t1 = static_cast<double>(ws_.timeline().viewEnd) / sr;
 
-    g.setFont(Theme::font(Theme::FontRole::Mono));
+    g.setFont(Theme::mono(9.5f));
     g.saveState();
-    g.reduceClipRegion(static_cast<int>(tm.x0), 0, getWidth() - static_cast<int>(tm.x0), getHeight());
+    g.reduceClipRegion(static_cast<int>(tm.x0), 0, std::max(0, getWidth() - static_cast<int>(tm.x0)), getHeight());
     const int minors = 5;
     for (double t = std::floor(t0 / step) * step; t <= t1 + step; t += step / minors)
     {
@@ -68,8 +69,8 @@ void Timeline::paint(juce::Graphics& g)
         const float x = static_cast<float>(tm.sampleToX(static_cast<int64_t>(std::llround(t * sr))));
         if (x < tm.x0 - 1 || x > tm.x1 + 1)
             continue;
-        g.setColour(major ? Theme::textDim : Theme::gridMajor);
-        g.drawVerticalLine(juce::roundToInt(x), static_cast<float>(getHeight() - (major ? 12 : 6)), static_cast<float>(getHeight() - 1));
+        g.setColour(major ? Theme::textFaint : Theme::gridMajor);
+        g.drawVerticalLine(juce::roundToInt(x), static_cast<float>(getHeight() - (major ? 9 : 4)), static_cast<float>(getHeight() - 1));
         if (major)
         {
             g.setColour(Theme::textDim);
@@ -82,7 +83,7 @@ void Timeline::paint(juce::Graphics& g)
     if (tl.cursor >= tl.viewStart && tl.cursor <= tl.viewEnd)
     {
         const float x = static_cast<float>(tm.sampleToX(tl.cursor));
-        g.setColour(Theme::accent);
+        g.setColour(Theme::text);
         juce::Path p;
         p.addTriangle(x - 5.0f, static_cast<float>(getHeight() - 9), x + 5.0f, static_cast<float>(getHeight() - 9), x, static_cast<float>(getHeight() - 1));
         g.fillPath(p);
