@@ -13,7 +13,11 @@
 #include <thread>
 #include <vector>
 
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
+
+#include <ctime>
 
 // HVDA Editor for Logic, peer discovery probe (PeerRegistry): in-process list, heartbeat files, stale /
 // malformed handling, atomic writes and the cross-instance capture read.
@@ -298,4 +302,109 @@ TEST_CASE("peer_log: one line per change, none while nothing changes", "[peers]"
     CHECK(lines() == 2);
     a->refresh();
     CHECK(lines() == 2);
+}
+
+// ---------------------------------------------------------------- fix round 1: failures leave a trace
+
+TEST_CASE("peer_errors: a heartbeat write denial is recorded, shown in the summary and logged", "[peers]")
+{
+    if (::geteuid() == 0)
+        SKIP("root ignores directory permissions");
+    TempDir dir;
+    PeerRegistry me(cfgFor(dir.path, true));
+    const auto peers = dir.path / "Peers";
+    ::chmod(peers.c_str(), 0555); // a sandbox write denial
+    CHECK_FALSE(me.writeHeartbeat());
+    me.refresh();
+    ::chmod(peers.c_str(), 0755);
+    const auto s = me.snapshot();
+    CHECK(s.heartbeatError.find("open: ") == 0);
+    CHECK(s.summary().find("heartbeat-write-error=\"open: ") != std::string::npos);
+    CHECK(slurp(dir.path / "Logs" / "peers.log").find("heartbeat-write-error=\"open: ") != std::string::npos);
+    CHECK(me.writeHeartbeat()); // recovers and the error clears
+    me.refresh();
+    CHECK(me.snapshot().heartbeatError.empty());
+    CHECK(me.summary().find("heartbeat-write-error") == std::string::npos);
+}
+
+TEST_CASE("peer_errors: an unwritable log is recorded and shown (stderr fallback), never fatal", "[peers]")
+{
+    TempDir dir;
+    writeText(dir.path / "blocker", "a regular file where the Logs directory should be");
+    auto c = cfgFor(dir.path);
+    c.logFile = dir.path / "blocker" / "Logs" / "peers.log";
+    PeerRegistry me(c);
+    me.refresh();
+    const auto s = me.snapshot();
+    CHECK_FALSE(s.logError.empty());
+    CHECK(s.summary().find("log-error=\"") != std::string::npos);
+}
+
+TEST_CASE("peer_skipped: stale, bad and future-dated files are counted and logged", "[peers]")
+{
+    TempDir dir;
+    const auto peers = dir.path / "Peers";
+    PeerRegistry me(cfgFor(dir.path, true));
+    writeText(peers / "s1.json", PeerRegistry::encode(fakeRemote("s1", wallNow() - 4.2)));
+    writeText(peers / "s2.json", PeerRegistry::encode(fakeRemote("s2", wallNow() - 3.5)));
+    writeText(peers / "f1.json", PeerRegistry::encode(fakeRemote("f1", wallNow() + 60.0)));
+    writeText(peers / "b1.json", "{nope");
+    writeText(peers / "b2.json", "");
+    me.refresh();
+    const auto s = me.snapshot();
+    CHECK(s.skippedStale == 2);
+    CHECK(s.skippedFuture == 1);
+    CHECK(s.skippedBad == 2);
+    CHECK(s.oldestStaleSeconds > 4.0);
+    CHECK(s.oldestStaleSeconds < 6.0);
+    CHECK(s.summary().find("skipped-stale=2(4.") != std::string::npos);
+    const std::string log = slurp(dir.path / "Logs" / "peers.log");
+    CHECK(log.find("skipped-stale=2(4.") != std::string::npos);
+    CHECK(log.find("skipped-bad=2") != std::string::npos);
+    CHECK(log.find("skipped-future=1") != std::string::npos);
+}
+
+TEST_CASE("peer_cleanup: old .tmp heartbeat leftovers are deleted, fresh ones stay", "[peers]")
+{
+    TempDir dir;
+    const auto peers = dir.path / "Peers";
+    PeerRegistry me(cfgFor(dir.path));
+    writeText(peers / ".dead.json.tmp", "{");
+    writeText(peers / ".fresh.json.tmp", "{");
+    struct timeval tv[2];
+    tv[0].tv_sec = tv[1].tv_sec = ::time(nullptr) - 7200;
+    tv[0].tv_usec = tv[1].tv_usec = 0;
+    REQUIRE(::utimes((peers / ".dead.json.tmp").c_str(), tv) == 0);
+    me.refresh();
+    CHECK_FALSE(std::filesystem::exists(peers / ".dead.json.tmp"));
+    CHECK(std::filesystem::exists(peers / ".fresh.json.tmp"));
+}
+
+TEST_CASE("peer_capture_read: a FIFO or directory named capture.wav is refused without blocking", "[peers]")
+{
+    TempDir dir;
+    std::filesystem::create_directories(dir.path / "fifo");
+    REQUIRE(::mkfifo((dir.path / "fifo" / "capture.wav").c_str(), 0600) == 0);
+    const auto r = PeerRegistry::readCaptureLength(dir.path / "fifo" / "capture.wav");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error == "not a regular file");
+    std::filesystem::create_directories(dir.path / "d" / "capture.wav");
+    CHECK_FALSE(PeerRegistry::readCaptureLength(dir.path / "d" / "capture.wav").ok);
+}
+
+TEST_CASE("peer_codec: a fragmented capture is capped at 8192 ranges so the heartbeat stays decodable", "[peers]")
+{
+    PeerRecord r = fakeRemote("frag", wallNow());
+    for (int64_t k = 0; k < 20000; ++k)
+        r.ranges.emplace_back(k * 100, k * 100 + 50 + (k % 7)); // gaps of 43..49 frames
+    PeerRecord back;
+    REQUIRE(PeerRegistry::decode(PeerRegistry::encode(r), back));
+    CHECK(back.ranges.size() <= 8192);
+    CHECK(back.ranges.size() > 4000);
+    CHECK(back.ranges.front().first == r.ranges.front().first);
+    CHECK(back.ranges.back().second == r.ranges.back().second);
+    PeerRecord small = fakeRemote("small", wallNow()); // a normal capture is untouched
+    small.ranges = {{0, 10}, {20, 30}};
+    REQUIRE(PeerRegistry::decode(PeerRegistry::encode(small), back));
+    CHECK(back.ranges == small.ranges);
 }

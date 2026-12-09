@@ -31,7 +31,7 @@ struct Live
 };
 Live& live()
 {
-    static Live l; // never destroyed before a registry: registries deregister in their destructor
+    static Live& l = *new Live; // intentionally leaked: survives static destruction (a registry may outlive main)
     return l;
 }
 
@@ -387,6 +387,15 @@ std::string timestamp(double unixSeconds)
     return o;
 }
 
+std::string skippedText(const PeerSnapshot& s)
+{
+    std::string o;
+    if (s.skippedStale != 0 || s.skippedBad != 0 || s.skippedFuture != 0)
+        o = "skipped-stale=" + std::to_string(s.skippedStale) + "(" + fmtSeconds(s.oldestStaleSeconds) + "s) skipped-bad=" +
+            std::to_string(s.skippedBad) + " skipped-future=" + std::to_string(s.skippedFuture);
+    return o;
+}
+
 std::string displayName(const PeerRecord& r)
 {
     return r.trackName.empty() ? std::string("(unnamed)") : r.trackName;
@@ -428,6 +437,12 @@ std::string PeerSnapshot::summary() const
         else
             s += " [read failed: " + e.length.error + "]";
     }
+    if (!heartbeatError.empty())
+        s += " heartbeat-write-error=\"" + heartbeatError + "\"";
+    if (!logError.empty())
+        s += " log-error=\"" + logError + "\"";
+    if (const std::string sk = skippedText(*this); !sk.empty())
+        s += " " + sk;
     return s;
 }
 
@@ -511,8 +526,45 @@ bool PeerRegistry::due() const
     return dirty || !wroteOnce_ || now() - lastBeat_ >= cfg_.heartbeatSeconds;
 }
 
-std::string PeerRegistry::encode(const PeerRecord& r)
+namespace
 {
+constexpr size_t kMaxRanges = 8192;
+
+/// At most kMaxRanges ranges: the smallest gaps are merged first (the result covers a little more than
+/// the capture, never less), so a fragmented capture never makes its heartbeat undecodable.
+std::vector<std::pair<int64_t, int64_t>> capRanges(const std::vector<std::pair<int64_t, int64_t>>& in)
+{
+    if (in.size() <= kMaxRanges)
+        return in;
+    std::vector<int64_t> gaps;
+    gaps.reserve(in.size() - 1);
+    for (size_t i = 1; i < in.size(); ++i)
+        gaps.push_back(in[i].first - in[i - 1].second);
+    std::vector<int64_t> sorted = gaps;
+    const size_t drop = in.size() - kMaxRanges; // gaps to close
+    std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(drop - 1), sorted.end());
+    const int64_t limit = sorted[drop - 1];
+    std::vector<std::pair<int64_t, int64_t>> out;
+    out.push_back(in.front());
+    size_t closed = 0;
+    for (size_t i = 1; i < in.size(); ++i)
+    {
+        if (gaps[i - 1] <= limit && closed < drop)
+        {
+            out.back().second = in[i].second;
+            ++closed;
+        }
+        else
+            out.push_back(in[i]);
+    }
+    return out;
+}
+} // namespace
+
+std::string PeerRegistry::encode(const PeerRecord& rec)
+{
+    PeerRecord r = rec;
+    r.ranges = capRanges(rec.ranges);
     std::string o = "{\"instanceId\":";
     jstr(o, r.instanceId);
     o += ",\"pid\":" + num(static_cast<double>(r.pid));
@@ -595,7 +647,7 @@ CaptureLength PeerRegistry::readCaptureLength(const std::filesystem::path& wav)
         out.error = "unexpected capture path";
         return out;
     }
-    const int fd = ::open(wav.c_str(), O_RDONLY); // read-only, no flock: never disturbs the writer
+    const int fd = ::open(wav.c_str(), O_RDONLY | O_NONBLOCK); // read-only, no flock: never disturbs the writer; a FIFO cannot block us
     if (fd < 0)
     {
         out.error = std::string("open: ") + std::strerror(errno);
@@ -605,6 +657,12 @@ CaptureLength PeerRegistry::readCaptureLength(const std::filesystem::path& wav)
     if (::fstat(fd, &st) != 0)
     {
         out.error = std::string("fstat: ") + std::strerror(errno);
+        ::close(fd);
+        return out;
+    }
+    if (!S_ISREG(st.st_mode))
+    {
+        out.error = "not a regular file";
         ::close(fd);
         return out;
     }
@@ -661,37 +719,47 @@ bool PeerRegistry::writeHeartbeat()
         return false;
     const PeerRecord r = selfCopy();
     const std::string text = encode(r);
+    std::string err;
+    const auto errno_ = [](const char* what) { return std::string(what) + ": " + std::strerror(errno); };
     std::error_code ec;
     std::filesystem::create_directories(cfg_.peersDir, ec);
+    if (ec)
+        err = "create_directories: " + ec.message();
     const auto tmp = cfg_.peersDir / ("." + id_ + ".json.tmp");
     const auto dst = cfg_.peersDir / (id_ + ".json");
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0)
-        return false;
-    bool ok = true;
-    size_t off = 0;
-    while (off < text.size())
+    if (err.empty())
     {
-        const ssize_t w = ::write(fd, text.data() + off, text.size() - off);
-        if (w <= 0)
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0)
+            err = errno_("open");
+        else
         {
-            ok = false;
-            break;
+            size_t off = 0;
+            while (off < text.size())
+            {
+                const ssize_t w = ::write(fd, text.data() + off, text.size() - off);
+                if (w <= 0)
+                {
+                    err = errno_("write");
+                    break;
+                }
+                off += static_cast<size_t>(w);
+            }
+            ::close(fd);
+            if (err.empty() && ::rename(tmp.c_str(), dst.c_str()) != 0)
+                err = errno_("rename");
+            if (!err.empty())
+                ::unlink(tmp.c_str());
         }
-        off += static_cast<size_t>(w);
     }
-    ::close(fd);
-    if (ok && ::rename(tmp.c_str(), dst.c_str()) != 0)
-        ok = false;
-    if (!ok)
-        ::unlink(tmp.c_str());
+    heartbeatError_ = err;
     lastBeat_ = r.heartbeat;
     wroteOnce_ = true;
     {
         std::lock_guard<std::mutex> lk(selfMu_);
         identityDirty_ = false;
     }
-    return ok;
+    return err.empty();
 }
 
 bool PeerRegistry::tick()
@@ -739,12 +807,28 @@ bool PeerRegistry::refresh()
         for (; !ec && it != end; it.increment(ec))
         {
             const auto& path = it->path();
-            if (path.extension() != ".json" || path.filename().string().front() == '.')
+            const std::string fname = path.filename().string();
+            if (!fname.empty() && fname.front() == '.')
+            {
+                // a heartbeat temp file: another instance's write in flight, or a crash leftover
+                struct stat tst{};
+                if (path.extension() == ".tmp" && fname != "." + id_ + ".json.tmp" && ::stat(path.c_str(), &tst) == 0 &&
+                    t - static_cast<double>(tst.st_mtime) > cfg_.cleanupSeconds)
+                {
+                    std::error_code rec;
+                    std::filesystem::remove(path, rec);
+                }
+                continue;
+            }
+            if (path.extension() != ".json")
                 continue;
             std::string text;
             PeerRecord r;
             if (!readSmallFile(path, text) || !decode(text, r))
-                continue; // malformed or vanished
+            {
+                ++s.skippedBad; // malformed or vanished
+                continue;
+            }
             const double age = t - r.heartbeat;
             if (age > cfg_.cleanupSeconds && !seen.count(r.instanceId))
             {
@@ -752,10 +836,19 @@ bool PeerRegistry::refresh()
                 std::filesystem::remove(path, rec); // a dead instance's leftover
                 continue;
             }
-            if (age >= cfg_.staleSeconds || age < -cfg_.staleSeconds)
+            if (age >= cfg_.staleSeconds && !seen.count(r.instanceId))
+            {
+                ++s.skippedStale;
+                s.oldestStaleSeconds = std::max(s.oldestStaleSeconds, age);
                 continue;
+            }
+            if (age < -cfg_.staleSeconds)
+            {
+                ++s.skippedFuture;
+                continue;
+            }
             if (!seen.insert(r.instanceId).second)
-                continue;
+                continue; // already known (in process, or this very instance's file)
             PeerEntry e;
             e.sameProcess = r.pid == pid_;
             e.viaFile = true;
@@ -775,13 +868,14 @@ bool PeerRegistry::refresh()
         if (e.hasCapture)
             e.length = readCaptureLength(e.rec.capturePath);
 
+    s.heartbeatError = heartbeatError_;
+    logIfChanged(s); // also fills s.logError
     bool changed;
     {
         std::lock_guard<std::mutex> lk(snapMu_);
         changed = !snap_.valid || snap_.summary() != s.summary();
         snap_ = s;
     }
-    logIfChanged(s);
     return changed;
 }
 
@@ -796,6 +890,10 @@ std::string PeerRegistry::logLine(const PeerSnapshot& s) const
     std::string o = timestamp(now()) + " inst=" + id_ + " pid=" + std::to_string(pid_) + " track=\"" + displayName(s.entries.front().rec) + "\"" +
                     " peers=" + std::to_string(s.total()) + " same-process=" + std::to_string(s.sameProcess()) +
                     " other-process=" + std::to_string(s.otherProcess());
+    if (!s.heartbeatError.empty())
+        o += " heartbeat-write-error=\"" + s.heartbeatError + "\"";
+    if (const std::string sk = skippedText(s); !sk.empty())
+        o += " " + sk;
     for (const auto& e : s.entries)
     {
         o += " | \"" + displayName(e.rec) + "\" inst=" + e.rec.instanceId + " pid=" + std::to_string(e.rec.pid) +
@@ -810,12 +908,14 @@ std::string PeerRegistry::logLine(const PeerSnapshot& s) const
     return o;
 }
 
-void PeerRegistry::logIfChanged(const PeerSnapshot& s)
+void PeerRegistry::logIfChanged(PeerSnapshot& s)
 {
+    s.logError = logError_; // what the previous attempt hit (cleared by a success below)
     if (cfg_.logFile.empty())
         return;
-    // A change is another peer set, another process type, a read result flip or a different whole second
-    // of capture length (a capture that grows does not log every heartbeat).
+    // A change is another peer set, another process type, a read result flip, a different whole second of
+    // capture length (a capture that grows does not log every heartbeat), a write error or another number
+    // of skipped files (their age is not part of it: it grows every second).
     std::string sig;
     for (const auto& e : s.entries)
     {
@@ -823,21 +923,35 @@ void PeerRegistry::logIfChanged(const PeerSnapshot& s)
         sig += !e.hasCapture ? "none" : e.length.ok ? std::to_string(static_cast<long long>(std::floor(e.length.seconds()))) : "err:" + e.length.error;
         sig += ";";
     }
+    sig += "hb:" + s.heartbeatError + ";skip:" + std::to_string(s.skippedStale) + "," + std::to_string(s.skippedBad) + "," +
+           std::to_string(s.skippedFuture);
     if (sig == lastSignature_)
         return;
     lastSignature_ = sig;
+    std::string err;
+    const std::string line = logLine(s) + "\n";
     std::error_code ec;
     std::filesystem::create_directories(cfg_.logFile.parent_path(), ec);
-    struct stat st{};
-    if (::stat(cfg_.logFile.c_str(), &st) == 0 && st.st_size > (1 << 20))
-        std::filesystem::rename(cfg_.logFile, cfg_.logFile.string() + ".1", ec);
-    const std::string line = logLine(s) + "\n";
-    const int fd = ::open(cfg_.logFile.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
-    if (fd >= 0)
+    if (ec)
+        err = "create_directories: " + ec.message();
+    else
     {
-        const ssize_t w = ::write(fd, line.data(), line.size()); // one write: lines of several instances never interleave
-        (void)w;
-        ::close(fd);
+        struct stat st{};
+        if (::stat(cfg_.logFile.c_str(), &st) == 0 && st.st_size > (1 << 20))
+            std::filesystem::rename(cfg_.logFile, cfg_.logFile.string() + ".1", ec);
+        const int fd = ::open(cfg_.logFile.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+        if (fd < 0)
+            err = std::string("open: ") + std::strerror(errno);
+        else
+        {
+            if (::write(fd, line.data(), line.size()) != static_cast<ssize_t>(line.size())) // one write: instances never interleave
+                err = std::string("write: ") + std::strerror(errno);
+            ::close(fd);
+        }
     }
+    logError_ = err;
+    s.logError = err;
+    if (!err.empty()) // the line must not be lost: stderr (the host's log) instead
+        std::fprintf(stderr, "[HVDA peers] cannot write %s (%s): %s", cfg_.logFile.c_str(), err.c_str(), line.c_str());
 }
 } // namespace hvda::plugin

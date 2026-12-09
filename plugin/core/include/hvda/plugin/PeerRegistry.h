@@ -61,6 +61,13 @@ struct PeerEntry
 struct PeerSnapshot
 {
     bool valid = false; ///< a scan has completed
+    // What went wrong (a sandbox denial must not look like "no peers"):
+    std::string heartbeatError; ///< the last heartbeat write failure ("rename: Operation not permitted"); empty: ok
+    std::string logError;       ///< the last peers.log open / write failure (the line went to stderr instead)
+    int skippedStale = 0;       ///< heartbeat files ignored as stale
+    int skippedBad = 0;         ///< ... as unreadable / malformed
+    int skippedFuture = 0;      ///< ... as dated in the future
+    double oldestStaleSeconds = 0.0; ///< age of the oldest stale one
     std::vector<PeerEntry> entries; ///< self first, then the others sorted by track name / id
     int total() const { return static_cast<int>(entries.size()); }
     int sameProcess() const;
@@ -119,7 +126,7 @@ public:
 private:
     PeerRecord selfCopy() const;
     double now() const;
-    void logIfChanged(const PeerSnapshot& s);
+    void logIfChanged(PeerSnapshot& s);
     std::string logLine(const PeerSnapshot& s) const;
 
     Config cfg_;
@@ -134,6 +141,8 @@ private:
     double lastBeat_ = -1.0e18;
     std::string lastSignature_;
     bool wroteOnce_ = false;
+    std::string heartbeatError_; ///< message thread
+    std::string logError_;       ///< message thread
 
     mutable std::mutex snapMu_;
     PeerSnapshot snap_;
