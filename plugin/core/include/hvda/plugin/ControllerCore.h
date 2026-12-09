@@ -292,6 +292,9 @@ public:
     /// Bumped (any thread) whenever a source's status / progress or a modification's audio changed:
     /// the editor polls it on its timer and refreshes only when it moved. Never blocks.
     uint64_t uiGeneration() const noexcept { return uiGeneration_.load(); }
+    /// Bumped (any thread) whenever an edit, undo, redo or restore changed what a modification renders.
+    /// Anything derived from a render (the aligned vocal layer) is valid only for the generation it was built at.
+    uint64_t editGeneration() const noexcept { return editGen_.load(); }
     /// The immutable analysis of the modification's source (null until analysed).
     std::shared_ptr<const AnalysedSource> analysisFor(const std::string& modId) const;
     /// What the editor shows of a modification's edit list.
@@ -392,6 +395,7 @@ private:
     bool mirrorLookupPending_ = false; ///< see resolveMirrorLookup()
     std::atomic<bool> auditionOriginal_{false};
     mutable std::atomic<uint64_t> uiGeneration_{1};
+    std::atomic<uint64_t> editGen_{1};
 
     std::deque<std::string> queue_;
     std::condition_variable queueCv_;

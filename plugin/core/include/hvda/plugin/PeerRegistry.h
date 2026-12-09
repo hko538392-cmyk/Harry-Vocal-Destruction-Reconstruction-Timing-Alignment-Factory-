@@ -1,5 +1,7 @@
 #pragma once
 
+#include <hvda/align/Lead.h>
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -34,6 +36,28 @@ struct PeerRecord
     std::vector<std::pair<int64_t, int64_t>> ranges; ///< captured timeline sample ranges [start, end)
     std::string capturePath;    ///< <captureDir>/capture.wav; empty: nothing captured
     double heartbeat = 0.0;     ///< unix seconds when written
+    // ---- vocal sync (schema 2; every field optional, absent in a heartbeat from an older build) ----
+    int schema = 2;             ///< 2 when written by this build; a reader ignores the fields below of a schema it does not know
+    std::string trackKey;       ///< session key (hex): the stable identity of the take, unlike instanceId
+    int64_t origin = 0;         ///< timeline sample of capture sample 0 (capture.wav frame f = timeline f + origin)
+    bool hasStats = false;
+    VocalStats stats;           ///< measured over this instance's capture
+    std::string believedLead;   ///< trackKey this instance currently believes is lead ("" = none)
+    LeadChoice choice;          ///< the user's last Make lead / Auto on this instance
+    std::string alignState;     ///< informational: idle | waiting | running | aligned | failed
+    std::string alignDetail;    ///< readable reason / lead name
+};
+
+/// The part of a PeerRecord the vocal-sync layer owns (set through PeerRegistry::setSync).
+struct SyncPublish
+{
+    std::string trackKey;
+    int64_t origin = 0;
+    bool hasStats = false;
+    VocalStats stats;
+    std::string believedLead;
+    LeadChoice choice;
+    std::string alignState, alignDetail;
 };
 
 /// Result of reading a capture.wav header read-only.
@@ -102,6 +126,8 @@ public:
 
     // ---- non-audio threads ----
     void setIdentity(const std::string& trackName, uint32_t colourARGB); ///< writes a heartbeat at the next tick()
+    /// Publishes the vocal-sync fields with the next heartbeat (written at the next tick() when they changed).
+    void setSync(const SyncPublish& p);
     void setCapture(double sampleRate, std::vector<std::pair<int64_t, int64_t>> ranges, const std::string& capturePath);
 
     // ---- message thread ----
