@@ -95,6 +95,26 @@ juce::Label* HvdaLookAndFeel::createSliderTextBox(juce::Slider& s)
     return l;
 }
 
+void HvdaLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float, float, juce::Slider::SliderStyle,
+                                       juce::Slider& s)
+{
+    const bool on = s.isEnabled();
+    const float cy = static_cast<float>(y) + static_cast<float>(h) * 0.5f;
+    const float x0 = static_cast<float>(x) + 7.0f, x1 = static_cast<float>(x + w) - 7.0f;
+    const float px = juce::jlimit(x0, x1, pos);
+    g.setColour(Theme::screen);
+    g.fillRoundedRectangle(x0 - 3.0f, cy - 3.0f, x1 - x0 + 6.0f, 6.0f, 3.0f);
+    g.setColour(Theme::hairline);
+    g.drawRoundedRectangle(x0 - 3.0f, cy - 3.0f, x1 - x0 + 6.0f, 6.0f, 3.0f, 1.0f);
+    g.setColour(on ? Theme::accent : Theme::textFaint);
+    g.fillRoundedRectangle(x0 - 2.0f, cy - 2.0f, std::max(0.0f, px - x0 + 2.0f), 4.0f, 2.0f);
+    const float r = s.isMouseOverOrDragging() && on ? 7.0f : 6.0f;
+    g.setColour(on ? Theme::text : Theme::textDim);
+    g.fillEllipse(px - r, cy - r, 2.0f * r, 2.0f * r);
+    g.setColour(Theme::hairline);
+    g.drawEllipse(px - r, cy - r, 2.0f * r, 2.0f * r, 1.0f);
+}
+
 void HvdaLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float startAngle, float endAngle,
                                        juce::Slider& s)
 {

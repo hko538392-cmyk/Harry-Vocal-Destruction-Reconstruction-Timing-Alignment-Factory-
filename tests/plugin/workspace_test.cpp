@@ -8,6 +8,7 @@
 
 #include <CaptureBackend.h>
 
+#include <ui/Inspector.h>
 #include <ui/NoteBlob.h>
 #include <ui/Theme.h>
 #include <ui/Workspace.h>
@@ -15,6 +16,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <thread>
+#include <filesystem>
 
 using namespace hvda;
 using namespace hvda::ui;
@@ -724,4 +726,256 @@ TEST_CASE("workspace_recovery_notice_says_what_happened", "[workspace]")
     const auto changed = recoveryNotice(kRecoveryHashMismatch, false);
     CHECK(changed.contains("audio"));
     CHECK_FALSE(changed.contains("crash-recovery copy"));
+}
+
+// ---- auto-lead page (Inspector) and lane badge ----
+
+namespace
+{
+juce::Slider* findSlider(juce::Component& c, const juce::String& name)
+{
+    if (auto* s = dynamic_cast<juce::Slider*>(&c))
+        if (s->getName() == name)
+            return s;
+    for (auto* child : c.getChildren())
+        if (auto* s = findSlider(*child, name))
+            return s;
+    return nullptr;
+}
+
+/// A backend that reports whatever sync view it is given and records what the UI asks of it.
+class FakeSyncBackend : public FakeBackend
+{
+public:
+    bool syncAvailable() const override { return true; }
+    SyncView syncView() override { return view; }
+    void setSyncValue(SyncControl c, double v) override { sets.emplace_back(c, v); }
+    void syncGesture(SyncControl c, bool begin) override { gestures.emplace_back(c, begin); }
+    void makeLead() override { ++makeLeadCalls; }
+    void useAutoLead() override { ++autoCalls; }
+
+    SyncView view;
+    std::vector<std::pair<SyncControl, double>> sets;
+    std::vector<std::pair<SyncControl, bool>> gestures;
+    int makeLeadCalls = 0, autoCalls = 0;
+};
+
+bool inside(const juce::Component& child, const juce::Component& parent)
+{
+    // a button's own bounds spill 1 px sideways; its face (kInset in) is what is drawn
+    return child.isVisible() && parent.getLocalBounds().expanded(1, 0).contains(child.getBounds());
+}
+} // namespace
+
+TEST_CASE("inspector_has_no_lead_page_without_auto_lead", "[workspace][vocalsync]")
+{
+    Juce j;
+    FakeBackend be;
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    ws.refresh();
+    // the pages and their controls exist in the tree but nothing of them is on screen
+    REQUIRE(findButton(ws, "Lead") != nullptr);
+    CHECK_FALSE(findButton(ws, "Lead")->isVisible());
+    CHECK_FALSE(findButton(ws, "Make lead")->isVisible());
+    CHECK_FALSE(findSlider(ws, "tightness")->isVisible());
+}
+
+TEST_CASE("inspector_lead_page_controls_reach_the_backend", "[workspace][vocalsync]")
+{
+    Juce j;
+    FakeSyncBackend be;
+    be.set({FakeBackend::track("Vox", 4.0, true, 1)});
+    be.view.canMakeLead = true;
+    be.view.line = "Waiting for other vocals: put HVDA Editor for Logic on the other vocal tracks";
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    ws.refresh();
+
+    auto* tab = findButton(ws, "Lead");
+    REQUIRE(tab != nullptr);
+    tab->onClick();
+    auto* tight = findSlider(ws, "tightness");
+    auto* feel = findSlider(ws, "feel");
+    auto* align = findButton(ws, "Align to lead");
+    auto* make = findButton(ws, "Make lead");
+    REQUIRE(tight != nullptr);
+    REQUIRE(feel != nullptr);
+    REQUIRE(align != nullptr);
+    REQUIRE(make != nullptr);
+    CHECK(tight->isVisible());
+    CHECK(tight->getValue() == Catch::Approx(0.85));
+    CHECK(feel->getValue() == Catch::Approx(0.35));
+
+    tight->setValue(0.5, juce::sendNotificationSync);
+    feel->setValue(0.9, juce::sendNotificationSync);
+    REQUIRE(be.sets.size() == 2);
+    CHECK(be.sets[0].first == SyncControl::Tightness);
+    CHECK(be.sets[0].second == Catch::Approx(0.5));
+    CHECK(be.sets[1].first == SyncControl::Feel);
+    CHECK(be.sets[1].second == Catch::Approx(0.9));
+
+    align->onClick();
+    REQUIRE(be.sets.size() == 3);
+    CHECK(be.sets[2].first == SyncControl::Align);
+    CHECK(be.sets[2].second == 0.0); // it was on: now off
+
+    make->onClick();
+    CHECK(be.makeLeadCalls == 1);
+
+    // once the lead was chosen by hand the button turns into the way back to the election
+    be.view.leadIsManual = true;
+    be.view.isLead = true;
+    be.view.badge = SyncBadge::Lead;
+    be.view.line = "This track is the lead (chosen by you)";
+    be.set(be.tracks()); // moves the generation
+    ws.refresh();
+    auto* autoBtn = findButton(ws, "Use auto lead");
+    REQUIRE(autoBtn != nullptr);
+    CHECK(findButton(ws, "Make lead") == nullptr);
+    autoBtn->onClick();
+    CHECK(be.autoCalls == 1);
+
+    // a control that cannot do anything is disabled, not just dead
+    be.view.canMakeLead = false;
+    be.view.leadIsManual = false;
+    be.view.isLead = false;
+    be.set(be.tracks());
+    ws.refresh();
+    REQUIRE(findButton(ws, "Make lead") != nullptr);
+    CHECK_FALSE(findButton(ws, "Make lead")->isEnabled());
+}
+
+TEST_CASE("inspector_lead_page_shows_every_state_whole_at_every_size", "[workspace][vocalsync]")
+{
+    Juce j;
+    FakeSyncBackend be;
+    be.set({FakeBackend::track("Vox", 4.0, true, 1)});
+    be.view.canMakeLead = true;
+    be.view.failed = true;
+    be.view.badge = SyncBadge::Failed;
+    be.view.leadName = "Lead Vox";
+    be.view.line = "Could not align: the lead's capture file could not be read (it may still be written by the other "
+                   "instance, or it was moved): the next try is automatic, nothing is changed in your recording";
+    Workspace ws;
+    ws.setBackend(&be);
+    ws.refresh();
+    const int sizes[][2] = {{900, 560}, {1100, 700}, {1600, 1000}, {3840, 2400}};
+    for (const auto& sz : sizes)
+    {
+        INFO(sz[0] << "x" << sz[1]);
+        ws.setSize(sz[0], sz[1]);
+        REQUIRE(findButton(ws, "Lead") != nullptr);
+        findButton(ws, "Lead")->onClick();
+        auto& insp = ws.inspector();
+        for (auto* name : {"tightness", "feel"})
+        {
+            auto* s = findSlider(ws, name);
+            REQUIRE(s != nullptr);
+            CHECK(inside(*s, insp));
+        }
+        CHECK(inside(*findButton(ws, "Align to lead"), insp));
+        CHECK(inside(*findButton(ws, "Make lead"), insp));
+        CHECK(insp.syncTextFits()); // the whole sentence, wrapped, nothing cut off
+        // the controls do not sit on top of each other
+        CHECK_FALSE(findSlider(ws, "tightness")->getBounds().intersects(findSlider(ws, "feel")->getBounds()));
+        CHECK_FALSE(findButton(ws, "Align to lead")->getBounds().intersects(findButton(ws, "Make lead")->getBounds()));
+    }
+}
+
+TEST_CASE("logic_backend_with_vocal_sync_is_honest_and_its_controls_are_real", "[workspace][capture][vocalsync]")
+{
+    Juce j;
+    hvda::test::TempDir dir;
+    plugin::CaptureEngine::Config cfg;
+    cfg.capturesRoot = dir.path / "cap";
+    cfg.confirmSeconds = 0.02;
+    cfg.idleRefreshSeconds = 0.02;
+    plugin::CaptureEngine engine(cfg);
+    engine.prepare(48000.0, 512, 1);
+    plugin::PeerRegistry::Config pc;
+    pc.peersDir = dir.path / "Peers";
+    plugin::PeerRegistry peers(pc);
+    peers.setIdentity("Lead Vox", 0);
+    plugin::VocalSync::Config sc;
+    sc.settleSeconds = 0.05;
+    sc.fastSettleSeconds = 0.05;
+    plugin::VocalSync sync(engine, peers, sc);
+    sync.setTrackName("Lead Vox");
+
+    std::vector<std::pair<SyncControl, double>> hooked;
+    CaptureBackend::SyncHooks hooks;
+    hooks.set = [&](SyncControl c, double v) { hooked.emplace_back(c, v); };
+    CaptureBackend be(engine, "Lead Vox", &sync, hooks);
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    ws.refresh();
+
+    const auto pump = [&] {
+        engine.tick();
+        const plugin::CaptureStatus st = engine.status();
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        for (const auto& sp : st.spans)
+            ranges.emplace_back(sp.start + st.timelineOrigin, sp.end + st.timelineOrigin);
+        std::string path;
+        if (st.captured && !st.captureDir.empty())
+            path = (std::filesystem::path(st.captureDir) / plugin::CaptureStore::kFileName).string();
+        peers.setCapture(st.sampleRate, std::move(ranges), path);
+        peers.tick();
+        sync.tick();
+    };
+
+    // nothing captured: the page says so, and Make lead is not offered as if it could work
+    REQUIRE(be.syncAvailable());
+    pump();
+    SyncView v = be.syncView();
+    CHECK(v.line.contains("Nothing captured"));
+    CHECK_FALSE(v.canMakeLead);
+    CHECK(v.badge == SyncBadge::None);
+
+    // the sliders and the toggle really change the instance's settings (and tell the shell's parameters)
+    be.setSyncValue(SyncControl::Tightness, 0.5);
+    be.setSyncValue(SyncControl::Feel, 0.2);
+    be.setSyncValue(SyncControl::Align, 0.0);
+    CHECK(sync.settings().tightness == Catch::Approx(0.5));
+    CHECK(sync.settings().feel == Catch::Approx(0.2));
+    CHECK_FALSE(sync.settings().enabled);
+    REQUIRE(hooked.size() == 3);
+    CHECK(hooked[2].first == SyncControl::Align);
+    be.setSyncValue(SyncControl::Align, 1.0);
+    CHECK(sync.settings().enabled);
+
+    // play the track once
+    const auto audio = hvda::test::phrase(48000.0);
+    std::vector<float> buf(512);
+    float* io[1] = {buf.data()};
+    const int64_t len = static_cast<int64_t>(audio->frames());
+    for (int64_t pos = 0; pos < len; pos += 512)
+    {
+        const int n = static_cast<int>(std::min<int64_t>(512, len - pos));
+        std::copy(audio->data[0].begin() + pos, audio->data[0].begin() + pos + n, buf.begin());
+        engine.process(io, 1, n, plugin::CaptureTransport{true, true, pos}, true);
+    }
+    engine.process(io, 1, 64, plugin::CaptureTransport{false, true, len}, true);
+    REQUIRE(pumpUntil([&] { pump(); return !ws.tracks().empty() && ws.tracks()[0]->view != nullptr && settled(ws) && be.syncView().canMakeLead; }, 120000));
+
+    // alone, nobody to align to: the page says that, and no lane claims to be aligned or the lead
+    v = be.syncView();
+    CHECK(v.badge != SyncBadge::Aligned);
+    CHECK(v.badge != SyncBadge::Aligning);
+
+    // Make lead is real: this track becomes the lead, the lane says so, and the way back works
+    be.makeLead();
+    REQUIRE(pumpUntil([&] { pump(); return be.syncView().isLead; }, 20000));
+    ws.refresh();
+    v = be.syncView();
+    CHECK(v.leadIsManual);
+    CHECK(v.line.contains("chosen by you"));
+    REQUIRE_FALSE(ws.tracks().empty());
+    CHECK(ws.tracks()[0]->snap.syncBadge == SyncBadge::Lead);
+    be.useAutoLead();
+    REQUIRE(pumpUntil([&] { pump(); return !be.syncView().leadIsManual; }, 20000));
 }

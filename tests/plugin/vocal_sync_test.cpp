@@ -3,6 +3,7 @@
 #include "FakeHost.h"
 
 #include <hvda/plugin/PeerRegistry.h>
+#include <hvda/plugin/VocalSync.h>
 
 #include <chrono>
 #include <fstream>
@@ -535,4 +536,53 @@ TEST_CASE("vocal sync: equal candidates agree on one lead; Make lead wins and pe
     // back to Auto: the newest choice wins on every instance
     other.sync->setAuto();
     REQUIRE(pumpUntil({&a, &b}, [&] { return !a.sync->status().leadIsManual && !b.sync->status().leadIsManual; }, 30000ms));
+}
+
+TEST_CASE("plug-in state: wrapper carries engine blob and settings; a legacy blob still loads; garbage never throws",
+          "[vocalsync][state]")
+{
+    const std::vector<uint8_t> engine = {'H', 'V', 'D', 'A', 1, 2, 3, 4, 5};
+    const std::vector<uint8_t> sync = {'H', 'V', 'S', 'Y', 1, 9};
+
+    SECTION("round trip")
+    {
+        const auto w = wrapPluginState(engine, sync);
+        const auto u = unwrapPluginState(w.data(), w.size());
+        REQUIRE(u.ok);
+        CHECK(std::vector<uint8_t>(u.engine, u.engine + u.engineSize) == engine);
+        CHECK(std::vector<uint8_t>(u.sync, u.sync + u.syncSize) == sync);
+    }
+    SECTION("an empty settings block is allowed")
+    {
+        const auto w = wrapPluginState(engine, {});
+        const auto u = unwrapPluginState(w.data(), w.size());
+        REQUIRE(u.ok);
+        CHECK(u.engineSize == engine.size());
+        CHECK(u.syncSize == 0);
+    }
+    SECTION("a blob saved before this feature is the engine blob, with no settings")
+    {
+        const auto u = unwrapPluginState(engine.data(), engine.size());
+        REQUIRE(u.ok);
+        CHECK(u.engine == engine.data());
+        CHECK(u.engineSize == engine.size());
+        CHECK(u.syncSize == 0);
+    }
+    SECTION("truncated or lying wrappers are refused")
+    {
+        const auto w = wrapPluginState(engine, sync);
+        for (size_t n = 0; n < w.size(); ++n)
+        {
+            const auto u = unwrapPluginState(w.data(), n);
+            if (n >= 4 && std::memcmp(w.data(), "HVDP", 4) == 0)
+                CHECK_FALSE(u.ok);
+        }
+        auto lie = w;
+        lie[5] = 0xff; // engine size far beyond the data
+        lie[6] = 0xff;
+        lie[7] = 0xff;
+        lie[8] = 0x7f;
+        CHECK_FALSE(unwrapPluginState(lie.data(), lie.size()).ok);
+        CHECK_FALSE(unwrapPluginState(nullptr, 0).ok);
+    }
 }

@@ -106,6 +106,25 @@ public:
     bool warning = false;
 };
 
+class SyncSample : public SampleBackend
+{
+public:
+    bool syncAvailable() const override { return true; }
+    SyncView syncView() override { return view; }
+    SyncView view;
+};
+
+juce::Button* findButton(juce::Component& c, const juce::String& text)
+{
+    if (auto* b = dynamic_cast<juce::Button*>(&c))
+        if (b->getButtonText() == text)
+            return b;
+    for (auto* child : c.getChildren())
+        if (auto* b = findButton(*child, text))
+            return b;
+    return nullptr;
+}
+
 bool write(Workspace& ws, int w, int h, float scale, const juce::File& file)
 {
     ws.setSize(w, h);
@@ -197,6 +216,50 @@ int main(int argc, char** argv)
         ok = ready(ws) && ok;
         place(ws, 1.0);
         ok = write(ws, 900, 560, scale, dir.getChildFile("real_logic.png")) && ok;
+    }
+    // the Lead page and the lane badge, in each state
+    struct Case
+    {
+        const char* file;
+        int w, h;
+        SyncBadge badge;
+        bool failed, isLead, manual, canMake;
+        const char* lead;
+        const char* line;
+    };
+    const Case cases[] = {
+        {"real_lead_aligned.png", 1100, 700, SyncBadge::Aligned, false, false, false, true, "Lead Vocal",
+         "Aligned to Lead Vocal (moves it up to 38 ms)"},
+        {"real_lead_failed.png", 900, 560, SyncBadge::Failed, true, false, false, true, "Lead Vocal",
+         "Could not align: the lead's capture file could not be read (it may still be written by the other instance, or it was "
+         "moved): the next try is automatic, nothing is changed in your recording"},
+        {"real_lead_leader.png", 900, 560, SyncBadge::Lead, false, true, true, true, "",
+         "This track is the lead (chosen by you)"},
+        {"real_lead_waiting.png", 1100, 700, SyncBadge::None, false, false, false, false, "",
+         "Waiting for other vocals: put HVDA Editor for Logic on the other vocal tracks"},
+    };
+    for (const auto& c : cases)
+    {
+        SyncSample be;
+        be.set({take("capture", "Dbl L", 1, 0.06, 0.0)});
+        be.view.badge = c.badge;
+        be.view.failed = c.failed;
+        be.view.isLead = c.isLead;
+        be.view.leadIsManual = c.manual;
+        be.view.canMakeLead = c.canMake;
+        be.view.leadName = c.lead;
+        be.view.line = c.line;
+        Workspace ws;
+        ws.setSize(c.w, c.h);
+        ws.setBackend(&be);
+        ok = ready(ws) && ok;
+        // the lane badge comes from the track snapshot
+        be.mutate([&](std::vector<TrackSnapshot>& ts) { ts[0].syncBadge = c.badge; });
+        ws.refresh();
+        place(ws, 1.0);
+        if (auto* tab = findButton(ws, "Lead"))
+            tab->onClick();
+        ok = write(ws, c.w, c.h, scale, dir.getChildFile(c.file)) && ok;
     }
     {
         SampleBackend be;

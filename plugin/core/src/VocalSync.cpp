@@ -84,7 +84,9 @@ std::string SyncStatus::line() const
     case SyncState::Analysing: return "Analysing this track...";
     case SyncState::NoPeers: return "Waiting for other vocals: put HVDA Editor for Logic on the other vocal tracks";
     case SyncState::WaitingForLead: return "Waiting for a lead: a track needs at least 2 s of voiced audio" + (detail.empty() ? std::string() : " (" + detail + ")");
-    case SyncState::IsLead: return leadIsManual ? "This track is the lead (chosen by you)" : "This track is the lead (picked automatically)";
+    case SyncState::IsLead:
+        return std::string(leadIsManual ? "This track is the lead (chosen by you)" : "This track is the lead (picked automatically)")
+               + (otherPeers == 0 ? ". Waiting for other vocals" : "");
     case SyncState::Disabled: return "Align to lead is off";
     case SyncState::Waiting: return "Waiting to align to " + lead + (detail.empty() ? std::string() : ": " + detail);
     case SyncState::Running: return "Aligning to " + lead + "..." + (detail.empty() ? std::string() : " " + detail);
@@ -355,8 +357,8 @@ void VocalSync::tick()
         st.state = captured ? SyncState::Analysing : SyncState::NothingCaptured;
     else if (!haveStatsNow)
         st.state = SyncState::Analysing;
-    else if (st.otherPeers == 0)
-        st.state = SyncState::NoPeers;
+    else if (st.otherPeers == 0 && !(settings_.choice.manual && settings_.choice.key == selfKey))
+        st.state = SyncState::NoPeers; // alone: nobody to lead or follow (unless the user already made this track the lead)
     else if (dec.key.empty())
     {
         st.state = SyncState::WaitingForLead;
@@ -777,5 +779,58 @@ void VocalSync::runAlign(const Job& job, EstCache& cache)
         else
             finish(SyncState::Failed, firstReason.empty() ? "no usable overlap with the lead" : firstReason, 0.0, transient, false);
     }
+}
+
+std::vector<uint8_t> wrapPluginState(const std::vector<uint8_t>& engine, const std::vector<uint8_t>& sync)
+{
+    std::vector<uint8_t> b = {'H', 'V', 'D', 'P', 1};
+    const auto putU32 = [&](size_t v) {
+        for (int i = 0; i < 4; ++i)
+            b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 255));
+    };
+    b.reserve(5 + 8 + engine.size() + sync.size());
+    putU32(engine.size());
+    b.insert(b.end(), engine.begin(), engine.end());
+    putU32(sync.size());
+    b.insert(b.end(), sync.begin(), sync.end());
+    return b;
+}
+
+UnwrappedState unwrapPluginState(const uint8_t* d, size_t n)
+{
+    UnwrappedState u;
+    if (d == nullptr || n == 0)
+        return u;
+    if (n < 4 || std::memcmp(d, "HVDP", 4) != 0)
+    {
+        u.ok = true; // legacy: the whole blob is the engine's
+        u.engine = d;
+        u.engineSize = n;
+        return u;
+    }
+    const auto getU32 = [&](size_t o) {
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i)
+            v |= static_cast<uint32_t>(d[o + static_cast<size_t>(i)]) << (8 * i);
+        return static_cast<size_t>(v);
+    };
+    if (n < 5 + 4 || d[4] != 1)
+        return u;
+    size_t o = 5;
+    const size_t es = getU32(o);
+    o += 4;
+    if (es > n - o || n - o - es < 4)
+        return u;
+    u.engine = d + o;
+    u.engineSize = es;
+    o += es;
+    const size_t ss = getU32(o);
+    o += 4;
+    if (ss > n - o)
+        return u;
+    u.sync = d + o;
+    u.syncSize = ss;
+    u.ok = true;
+    return u;
 }
 } // namespace hvda::plugin
