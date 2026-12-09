@@ -28,7 +28,7 @@ endif()
 
 # HVDA Editor for Logic capture engine (non-ARA auto-capture). Its own executable: it replaces global
 # operator new for the audio-thread allocation test.
-add_executable(hvda_capture_tests plugin/capture_test.cpp)
+add_executable(hvda_capture_tests plugin/capture_test.cpp plugin/peer_test.cpp)
 target_link_libraries(hvda_capture_tests PRIVATE hvda_plugin_core hvda_test_support Catch2::Catch2WithMain)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_capture_tests PRIVATE -Wall -Wextra -Wpedantic)

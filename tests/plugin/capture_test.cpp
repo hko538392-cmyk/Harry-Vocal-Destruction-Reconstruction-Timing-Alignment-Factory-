@@ -3,6 +3,7 @@
 #include "FakeHost.h"
 
 #include <hvda/plugin/CaptureEngine.h>
+#include <hvda/plugin/PeerRegistry.h>
 
 #include <algorithm>
 #include <atomic>
@@ -269,6 +270,60 @@ TEST_CASE("capture_places_audio_on_timeline: playhead jumps, loops and two passe
         INFO(n.range.start << " .. " << n.range.end);
         CHECK((n.range.start >= sec(0.48) && n.range.end <= sec(2.22))); // (hop / frame granularity)
     }
+}
+
+TEST_CASE("peer_registry_active_audio_thread_no_alloc_no_lock: process() with live peer discovery running", "[capture][peers]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    CaptureEngine e(testConfig(dir.path / "caps"));
+    e.prepare(kSr, 256, 1);
+
+    // two instances discovering each other, heartbeating every few ms on a "message thread"
+    PeerRegistry::Config pc;
+    pc.peersDir = dir.path / "Peers";
+    pc.heartbeatSeconds = 0.002;
+    PeerRegistry a(pc), b(pc);
+    a.setIdentity("Lead Vox", 0xff00ff00u);
+    b.setIdentity("Dbl L", 0);
+    std::atomic<bool> stop{false};
+    std::thread msg([&] {
+        while (!stop.load())
+        {
+            const auto st = e.status();
+            std::vector<std::pair<int64_t, int64_t>> r;
+            for (const auto& sp : st.spans)
+                r.emplace_back(sp.start + st.timelineOrigin, sp.end + st.timelineOrigin);
+            a.setCapture(st.sampleRate, r, st.captureDir.empty() ? std::string() : st.captureDir + "/capture.wav");
+            a.tick();
+            b.tick();
+            std::this_thread::sleep_for(1ms);
+        }
+    });
+
+    std::vector<float> buf(256, 0.0f);
+    float* io[1] = {buf.data()};
+    const auto block = [&](bool playing, int64_t pos, int n) {
+        for (int i = 0; i < n; ++i)
+            buf[static_cast<size_t>(i)] = inputAt(tl, 0, pos + i);
+        e.process(io, 1, n, CaptureTransport{playing, true, pos}, true);
+    };
+    block(true, 0, 256); // warm up (first-touch)
+    const long locksBefore = e.rtLockAttempts();
+    g_allocCount = 0;
+    g_countAllocs = true;
+    for (int64_t p = 0; p < static_cast<int64_t>(tl.frames()); p += 256)
+        block(true, p, 256);
+    block(false, 0, 256);
+    g_countAllocs = false;
+    stop = true;
+    msg.join();
+    CHECK(g_allocCount.load() == 0);
+    CHECK(e.rtLockAttempts() == locksBefore);
+    CHECK(locksBefore == 0);
+    REQUIRE(e.waitUntilSettled(kWait));
+    a.refresh();
+    CHECK(a.snapshot().total() == 2);
 }
 
 TEST_CASE("capture_audio_thread_no_alloc_no_lock: process() never allocates, locks or waits", "[capture]")

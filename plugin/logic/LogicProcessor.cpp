@@ -18,6 +18,10 @@ HvdaLogicProcessor::HvdaLogicProcessor()
     cfg.renderWorkers = juce::jlimit(1, 4, juce::SystemStats::getNumCpus() / 4);
     cfg.analysisWorkers = 1;
     engine_ = std::make_unique<CaptureEngine>(std::move(cfg));
+    PeerRegistry::Config pc;
+    pc.peersDir = PeerRegistry::defaultPeersDir();
+    pc.logFile = PeerRegistry::defaultLogFile();
+    peers_ = std::make_unique<PeerRegistry>(std::move(pc));
     setLatencySamples(0);
     startTimerHz(20);
 }
@@ -25,6 +29,7 @@ HvdaLogicProcessor::HvdaLogicProcessor()
 HvdaLogicProcessor::~HvdaLogicProcessor()
 {
     stopTimer();
+    peers_.reset(); // leaves the peer list and deletes the heartbeat file
     engine_.reset(); // joins the capture / analysis / render workers, flushes the crash mirror
 }
 
@@ -87,6 +92,29 @@ void HvdaLogicProcessor::setStateInformation(const void* data, int size)
 void HvdaLogicProcessor::timerCallback()
 {
     engine_->tick();
+    if (peers_ != nullptr && peers_->due())
+    {
+        const CaptureStatus st = engine_->status();
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        for (const auto& sp : st.spans)
+            ranges.emplace_back(sp.start + st.timelineOrigin, sp.end + st.timelineOrigin);
+        std::string path;
+        if (st.captured && !st.captureDir.empty())
+            path = (std::filesystem::path(st.captureDir) / CaptureStore::kFileName).string();
+        peers_->setCapture(st.sampleRate, std::move(ranges), path);
+        peers_->tick();
+    }
+}
+
+void HvdaLogicProcessor::updateTrackProperties(const TrackProperties& properties)
+{
+    if (peers_ != nullptr)
+        peers_->setIdentity(properties.name ? properties.name->toStdString() : std::string(), properties.colourARGB.value_or(0));
+}
+
+juce::String HvdaLogicProcessor::peerSummary() const
+{
+    return peers_ != nullptr ? juce::String(peers_->summary()) : juce::String();
 }
 
 juce::AudioProcessorEditor* HvdaLogicProcessor::createEditor()
