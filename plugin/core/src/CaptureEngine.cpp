@@ -441,7 +441,9 @@ void CaptureEngine::process(float* const* io, int channels, int n, const Capture
         }
 
         // 2. output: processed audio where captured + analysed, the live input elsewhere
-        renderOutput(sub.data(), ch, m, pos - origin_.load(std::memory_order_acquire), realtime);
+        const int64_t capPos = pos - origin_.load(std::memory_order_acquire);
+        renderOutput(sub.data(), ch, m, capPos, realtime);
+        overlayAligned(sub.data(), ch, m, capPos, realtime);
     }
 }
 
@@ -490,7 +492,9 @@ void CaptureEngine::offlineWaitFor(int64_t a, int64_t b) noexcept
 void CaptureEngine::renderOutput(float* const* io, int ch, int n, int64_t pos, bool realtime) noexcept
 {
     // `pos` is in capture samples (timeline - origin)
+    renderPlayed_ = false;
     const bool contiguous = pos == fadeNext_;
+    const bool fullAtEntry = contiguous && fadeGain_ >= 1.0; // the render played up to this block
     fadeNext_ = pos + n;
     if (realtime && core_->auditionOriginal())
     {
@@ -619,6 +623,8 @@ void CaptureEngine::renderOutput(float* const* io, int ch, int n, int64_t pos, b
         fadeGain_ = g;
         if (g <= 0.0)
             continue; // the live input
+        if (g >= 1.0 && fullAtEntry && !overridden && i == n - 1)
+            renderPlayed_ = true;
         if (g >= 1.0)
         {
             for (int oc = 0; oc < ch; ++oc)
@@ -632,6 +638,117 @@ void CaptureEngine::renderOutput(float* const* io, int ch, int n, int64_t pos, b
             const float l = io[oc][i], r = renderOut(oc, i);
             if (l != r) // a bit-identical sample passes as is
                 io[oc][i] = static_cast<float>(wl * l + wr * r);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// vocal sync
+
+AlignSource CaptureEngine::alignSource() const
+{
+    AlignSource a;
+    a.editGeneration = core_->editGeneration();
+    a.renderPending = core_->renderPending(kModId);
+    a.hasEdits = !core_->editSnapshot(kModId).noteEdits.empty();
+    a.origin = origin_.load();
+    a.sampleRate = storeRate_.load();
+    auto rg = handle_->acquire();
+    std::lock_guard<CheckedMutex> lk(mu_);
+    if (rg && rg->analysis && rg->audio && rg->audio.get() == mapAudio_.get())
+    {
+        a.analysis = rg->analysis;
+        a.spans = valid_.intervals();
+    }
+    return a;
+}
+
+bool CaptureEngine::readEditedRender(int64_t start, int64_t n, int channels, std::vector<std::vector<float>>& out) const
+{
+    auto rg = handle_->acquire();
+    if (!rg || !rg->cache || n <= 0 || channels <= 0 || channels > kMaxChannels)
+        return false;
+    out.assign(static_cast<size_t>(channels), std::vector<float>(static_cast<size_t>(n), 0.0f));
+    std::array<float*, kMaxChannels> p{};
+    constexpr int64_t kChunk = 1 << 14;
+    for (int64_t off = 0; off < n; off += kChunk)
+    {
+        const int m = static_cast<int>(std::min(kChunk, n - off));
+        for (int c = 0; c < channels; ++c)
+            p[static_cast<size_t>(c)] = out[static_cast<size_t>(c)].data() + off;
+        rg->cache->read(start + off, p.data(), channels, m);
+    }
+    return true;
+}
+
+void CaptureEngine::publishAlignedLayer(std::shared_ptr<const AlignedLayer> layer)
+{
+    auto h = std::make_unique<LayerHolder>();
+    h->layer = std::move(layer);
+    layer_.publish(std::move(h));
+    layer_.reclaim();
+    generation_.fetch_add(1);
+}
+
+std::shared_ptr<const AlignedLayer> CaptureEngine::alignedLayer() const
+{
+    auto g = layer_.acquire();
+    return g ? g->layer : nullptr;
+}
+
+void CaptureEngine::overlayAligned(float* const* io, int ch, int n, int64_t pos, bool realtime) noexcept
+{
+    // Audio thread: one RtSlot acquire, pointer / integer compares and a sample loop. No allocation, lock
+    // or I/O. Valid only while the render played throughout this block (not muted / overridden / A-B) and
+    // the layer still belongs to the core's current samples and edits.
+    if (!renderPlayed_ || ch <= 0 || n <= 0)
+        return;
+    if (realtime && (core_->auditionOriginal() || !handle_->audible()))
+        return;
+    auto lg = layer_.acquire();
+    if (!lg || !lg->layer || lg->layer->pieces.empty())
+        return;
+    const AlignedLayer& L = *lg->layer;
+    if (L.editGeneration != core_->editGeneration())
+        return;
+    auto rg = handle_->acquire();
+    if (!rg || !rg->analysis || rg->audio.get() != L.sourceKey.get())
+        return;
+    const double rate = hostRate_.load();
+    const double fade = std::max(1.0, cfg_.crossfadeSeconds * (rate > 0 ? rate : 48000.0));
+    constexpr double kHalfPi = 1.5707963267948966;
+    const auto& pcs = L.pieces;
+    auto it = std::lower_bound(pcs.begin(), pcs.end(), pos, [](const AlignedLayer::Piece& x, int64_t p) { return x.end <= p; });
+    for (; it != pcs.end() && it->start < pos + n; ++it)
+    {
+        const int pch = static_cast<int>(it->data.size());
+        if (pch == 0)
+            continue;
+        const int64_t a = std::max(pos, it->start), b = std::min(pos + n, it->end);
+        for (int64_t p = a; p < b; ++p)
+        {
+            const double w = std::min(1.0, static_cast<double>(std::min(p - it->start + 1, it->end - p)) / fade);
+            const double wr = std::sin(w * kHalfPi), wl = std::cos(w * kHalfPi);
+            const int i = static_cast<int>(p - pos);
+            const size_t k = static_cast<size_t>(p - it->start);
+            for (int oc = 0; oc < ch; ++oc)
+            {
+                float r;
+                if (pch == ch)
+                    r = it->data[static_cast<size_t>(oc)][k];
+                else if (pch == 1)
+                    r = it->data[0][k];
+                else if (ch == 1)
+                {
+                    float s = 0.0f;
+                    for (int c = 0; c < pch; ++c)
+                        s += it->data[static_cast<size_t>(c)][k];
+                    r = s / static_cast<float>(pch);
+                }
+                else
+                    r = oc < pch ? it->data[static_cast<size_t>(oc)][k] : 0.0f;
+                io[oc][i] = static_cast<float>(wl * io[oc][i] + wr * r);
+            }
         }
     }
 }

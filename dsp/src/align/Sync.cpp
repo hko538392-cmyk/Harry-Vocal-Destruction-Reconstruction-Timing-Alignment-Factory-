@@ -217,7 +217,7 @@ Peak findPeak(const Corr& r)
     return p;
 }
 
-constexpr double kMinRho = 0.15, kMinZ = 6.0;
+constexpr double kMinRho = 0.30, kMinZ = 9.0; // whole-file evidence needed to call two takes the same performance
 
 std::vector<float> toMono(const float* x, size_t n)
 {
@@ -237,7 +237,7 @@ struct LocalOffset
 /// [centre - radius, centre + radius]. Only confident windows are returned (rho, z above the window
 /// thresholds), in time order.
 std::vector<LocalOffset> windowOffsets(const Envelope& el, const Envelope& ef, int64_t t0, int64_t t1, int centre, int radius,
-                                       std::vector<double>* rhos = nullptr)
+                                       double minRho, double minZ, std::vector<double>* rhos = nullptr, int* totalWindows = nullptr)
 {
     const int64_t win = static_cast<int64_t>(6.0 / kHopSec), hopW = static_cast<int64_t>(3.0 / kHopSec);
     std::vector<LocalOffset> out;
@@ -246,9 +246,11 @@ std::vector<LocalOffset> windowOffsets(const Envelope& el, const Envelope& ef, i
         const int64_t b = std::min(a + win, t1);
         if (b - a < win / 2)
             break;
+        if (totalWindows != nullptr)
+            ++*totalWindows;
         const Corr c = correlate(el.v, ef.v, a, b, centre - radius, centre + radius);
         const Peak p = findPeak(c);
-        if (!p.ok || p.rho < 0.2 || p.z < 5.0)
+        if (!p.ok || p.rho < minRho || p.z < minZ)
             continue;
         out.push_back({0.5 * static_cast<double>(a + b), p.lag});
         if (rhos != nullptr)
@@ -264,8 +266,94 @@ struct Coarse
     double offFrames = 0.0, rho = 0.0, z = 0.0;
 };
 
+/// The envelope smeared by ~30 ms (several box passes, then re-normalised): onsets of a take that drifts
+/// by tens of milliseconds inside a window still overlap, so the windows can vote on a coarse offset.
+Envelope blurred(const Envelope& in)
+{
+    Envelope e = in;
+    std::vector<float> tmp(e.v.size());
+    for (int pass = 0; pass < 5; ++pass)
+    {
+        for (size_t i = 0; i < e.v.size(); ++i)
+        {
+            double s = 0.0;
+            int cnt = 0;
+            for (int k = -4; k <= 4; ++k)
+            {
+                const int64_t j = static_cast<int64_t>(i) + k;
+                if (j >= 0 && j < static_cast<int64_t>(e.v.size()))
+                {
+                    s += e.v[static_cast<size_t>(j)];
+                    ++cnt;
+                }
+            }
+            tmp[i] = static_cast<float>(s / cnt);
+        }
+        e.v.swap(tmp);
+    }
+    double mean = 0.0;
+    for (float x : e.v)
+        mean += x;
+    mean /= static_cast<double>(std::max<size_t>(1, e.v.size()));
+    double var = 0.0;
+    for (float& x : e.v)
+    {
+        x = static_cast<float>(x - mean);
+        var += static_cast<double>(x) * x;
+    }
+    const double sd = std::sqrt(var / static_cast<double>(std::max<size_t>(1, e.v.size())));
+    if (sd > 1.0e-9)
+        for (float& x : e.v)
+            x = static_cast<float>(x / sd);
+    return e;
+}
+
+/// Up to `maxCount` local maxima of a window's correlation (best first), at least `minSep` lags apart.
+struct Cand
+{
+    double lag, rho;
+};
+std::vector<Cand> topPeaks(const Corr& r, int maxCount, int minSep, double minRho, double minZ)
+{
+    std::vector<Cand> out;
+    if (r.c.size() < 8 || r.ea < 1.0e-6 || r.eb < 1.0e-6)
+        return out;
+    double mean = 0.0, m2 = 0.0;
+    for (double v : r.c)
+    {
+        mean += v;
+        m2 += v * v;
+    }
+    mean /= static_cast<double>(r.c.size());
+    const double sd = std::sqrt(std::max(1.0e-12, m2 / static_cast<double>(r.c.size()) - mean * mean));
+    std::vector<size_t> idx;
+    for (size_t i = 1; i + 1 < r.c.size(); ++i)
+        if (r.c[i] >= r.c[i - 1] && r.c[i] > r.c[i + 1] && r.c[i] >= minRho && (r.c[i] - mean) / sd >= minZ)
+            idx.push_back(i);
+    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return r.c[a] > r.c[b]; });
+    for (size_t i : idx)
+    {
+        bool near = false;
+        for (const Cand& c : out)
+            if (std::fabs(c.lag - (static_cast<double>(r.lo) + static_cast<double>(i))) < minSep)
+                near = true;
+        if (near)
+            continue;
+        double lag = static_cast<double>(r.lo) + static_cast<double>(i);
+        const double y0 = r.c[i - 1], y1 = r.c[i], y2 = r.c[i + 1], den = y0 - 2.0 * y1 + y2;
+        if (den < -1.0e-12)
+            lag += std::clamp(0.5 * (y0 - y2) / den, -0.5, 0.5);
+        out.push_back({lag, r.c[i]});
+        if (static_cast<int>(out.size()) >= maxCount)
+            break;
+    }
+    return out;
+}
+
 /// The whole-file correlation when it is clear; for a take that drifts (a stretched double, a different
-/// tempo feel) the whole-file peak smears, so the median of independent windows is used instead.
+/// tempo feel) the whole-file peak smears, so independent 8 s windows vote instead: each window offers its
+/// best peaks and the offset that most windows agree on (within 0.4 s, so drift inside it is tolerated)
+/// wins. Unrelated takes do not vote together.
 Coarse coarseOffset(const Envelope& el, const Envelope& ef, double maxOffsetSec)
 {
     Coarse r;
@@ -285,31 +373,55 @@ Coarse coarseOffset(const Envelope& el, const Envelope& ef, double maxOffsetSec)
         r.offFrames = p.lag;
         return r;
     }
-    std::vector<double> rhos;
-    auto w = windowOffsets(el, ef, 0, static_cast<int64_t>(el.v.size()), 0, maxLag, &rhos);
-    if (w.size() >= 2)
+    const int64_t win = static_cast<int64_t>(8.0 / kHopSec), hopW = static_cast<int64_t>(4.0 / kHopSec);
+    const int64_t n = static_cast<int64_t>(el.v.size());
+    const Envelope bl = blurred(el), bf = blurred(ef);
+    std::vector<std::vector<Cand>> perWin;
+    for (int64_t a = 0; a + win / 2 <= n; a += hopW)
     {
-        std::vector<double> o;
-        for (const auto& x : w)
-            o.push_back(x.offFrames);
-        std::sort(o.begin(), o.end());
-        const double med = o[o.size() / 2];
-        std::vector<double> keep, keepRho;
-        for (size_t i = 0; i < w.size(); ++i)
-            if (std::fabs(w[i].offFrames - med) * kHopSec < 0.6)
-            {
-                keep.push_back(w[i].offFrames);
-                keepRho.push_back(rhos[i]);
-            }
-        if (keep.size() >= 2)
+        const int64_t b = std::min(a + win, n);
+        perWin.push_back(topPeaks(correlate(bl.v, bf.v, a, b, -maxLag, maxLag), 3, static_cast<int>(0.15 / kHopSec), 0.45, 3.0));
+    }
+    const int total = static_cast<int>(perWin.size());
+    const double tol = 0.4 / kHopSec;
+    int bestVotes = 0;
+    double bestSum = 0.0;
+    std::vector<double> bestLags, bestRhos;
+    for (size_t w = 0; w < perWin.size(); ++w)
+        for (const Cand& seed : perWin[w])
         {
-            std::sort(keep.begin(), keep.end());
-            std::sort(keepRho.begin(), keepRho.end());
-            r.ok = true;
-            r.offFrames = keep[keep.size() / 2];
-            r.rho = keepRho[keepRho.size() / 2];
-            return r;
+            std::vector<double> lags, rhos;
+            for (const auto& other : perWin)
+            {
+                const Cand* hit = nullptr;
+                for (const Cand& c2 : other)
+                    if (std::fabs(c2.lag - seed.lag) <= tol && (hit == nullptr || c2.rho > hit->rho))
+                        hit = &c2;
+                if (hit != nullptr)
+                {
+                    lags.push_back(hit->lag);
+                    rhos.push_back(hit->rho);
+                }
+            }
+            double sum = 0.0;
+            for (double v : rhos)
+                sum += v;
+            if (static_cast<int>(lags.size()) > bestVotes || (static_cast<int>(lags.size()) == bestVotes && sum > bestSum))
+            {
+                bestVotes = static_cast<int>(lags.size());
+                bestSum = sum;
+                bestLags = lags;
+                bestRhos = rhos;
+            }
         }
+    if (bestVotes >= 2 && static_cast<double>(bestVotes) >= 0.4 * total)
+    {
+        std::sort(bestLags.begin(), bestLags.end());
+        std::sort(bestRhos.begin(), bestRhos.end());
+        r.ok = true;
+        r.offFrames = bestLags[bestLags.size() / 2];
+        r.rho = bestRhos[bestRhos.size() / 2];
+        return r;
     }
     r.reason = "the two captures do not look like the same performance";
     return r;
@@ -457,7 +569,7 @@ SyncResult alignToLead(const float* lead, size_t leadN, const float* follower, s
     if (t1 - t0 >= static_cast<int64_t>(6.0 / kHopSec))
     {
         const int centre = static_cast<int>(std::lround(coarseFrames));
-        drift = windowOffsets(el, ef, t0, t1, centre, static_cast<int>(0.8 / kHopSec));
+        drift = windowOffsets(el, ef, t0, t1, centre, static_cast<int>(0.8 / kHopSec), 0.2, 5.0);
         // a window that disagrees with both neighbours is a mis-pick: median of three
         std::vector<LocalOffset> sm = drift;
         for (size_t i = 1; i + 1 < drift.size(); ++i)

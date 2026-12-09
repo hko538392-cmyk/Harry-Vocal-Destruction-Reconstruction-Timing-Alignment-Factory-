@@ -1,5 +1,6 @@
 #pragma once
 
+#include <hvda/plugin/AlignedLayer.h>
 #include <hvda/plugin/CaptureStore.h>
 #include <hvda/plugin/ControllerCore.h>
 #include <hvda/plugin/RtSlot.h>
@@ -167,6 +168,18 @@ struct CaptureManifest
     static bool decode(const std::vector<uint8_t>& bytes, CaptureManifest& out);
 };
 
+/// What the vocal-sync layer needs of this capture at one moment (CaptureEngine::alignSource).
+struct AlignSource
+{
+    std::shared_ptr<const AnalysedSource> analysis;       ///< null until the capture is analysed
+    std::vector<std::pair<int64_t, int64_t>> spans;       ///< playable (analysed) capture samples
+    uint64_t editGeneration = 0;
+    bool hasEdits = false;                                ///< note edits exist: the render differs from the capture
+    bool renderPending = false;                           ///< an edit is still being rendered
+    int64_t origin = 0;                                   ///< timeline sample of capture sample 0
+    double sampleRate = 0.0;
+};
+
 class CaptureEngine
 {
 public:
@@ -261,6 +274,15 @@ public:
     bool waitUntilCaptured(std::chrono::milliseconds timeout);
     /// Tests: the spans the audio thread currently plays processed audio for.
     IntervalSet playableSpans() const;
+    // ---- vocal sync (any non-audio thread) ----
+    AlignSource alignSource() const;
+    /// The core's current render (edits applied; the capture where never rendered) for capture samples
+    /// [start, start + n), planar, `channels` channels. False when the core has no render yet.
+    bool readEditedRender(int64_t start, int64_t n, int channels, std::vector<std::vector<float>>& out) const;
+    /// Publishes (or, with null, withdraws) the time-aligned layer the audio thread overlays.
+    void publishAlignedLayer(std::shared_ptr<const AlignedLayer> layer);
+    /// The currently published layer (null: none).
+    std::shared_ptr<const AlignedLayer> alignedLayer() const;
     /// Tests: parks the capture worker while it holds the engine lock (true returns once it does).
     void pauseWorkerForTest(bool paused);
     /// Tests: engine-lock attempts made from inside process().
@@ -298,6 +320,7 @@ private:
     bool readForCore(int64_t start, int64_t n, float* const* out, int channels);
     // audio thread
     void renderOutput(float* const* io, int ch, int n, int64_t pos, bool realtime) noexcept;
+    void overlayAligned(float* const* io, int ch, int n, int64_t pos, bool realtime) noexcept;
     void offlineWaitFor(int64_t a, int64_t b) noexcept;
 
     Config cfg_;
@@ -322,6 +345,12 @@ private:
     std::atomic<uint64_t> liveOverrides_{0};
     std::atomic<int64_t> origin_{0}; ///< timeline sample of capture sample 0
     RtSlot<PlaybackMap> map_;
+    struct LayerHolder
+    {
+        std::shared_ptr<const AlignedLayer> layer;
+    };
+    RtSlot<LayerHolder> layer_;
+    bool renderPlayed_ = false; ///< audio thread: the last renderOutput block played the render throughout
 
     // ---- engine state (worker / message / core reader threads), guarded by mu_ ----
     mutable CheckedMutex mu_;
