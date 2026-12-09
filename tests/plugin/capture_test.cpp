@@ -326,6 +326,96 @@ TEST_CASE("peer_registry_active_audio_thread_no_alloc_no_lock: process() with li
     CHECK(a.snapshot().total() == 2);
 }
 
+TEST_CASE("aligned_layer_overlay_audio_thread: plays the layer with no allocation, lock or wait; stale layers never play", "[capture][vocalsync]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    auto cfg = testConfig(dir.path);
+    CaptureEngine e(cfg);
+    e.prepare(kSr, 256, 1);
+    play(e, tl, 0, static_cast<int64_t>(tl.frames()), 256);
+    REQUIRE(e.waitUntilSettled(kWait));
+    const auto notes = e.core().notesFor(CaptureEngine::kModId);
+    REQUIRE_FALSE(notes.empty());
+    REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(notes[0].range, 150.0f)) != 0);
+    REQUIRE(e.core().waitForRender(*e.handle(), 0, static_cast<int64_t>(tl.frames()), kWait));
+
+    const AlignSource src = e.alignSource();
+    REQUIRE(src.analysis);
+    REQUIRE_FALSE(src.spans.empty());
+    // a layer of constant 0.25 over [0.6 s, 1.2 s)
+    const int64_t a = sec(0.6), b = sec(1.2);
+    const auto makeLayer = [&](uint64_t gen) {
+        auto L = std::make_shared<AlignedLayer>();
+        L->sourceKey = src.analysis->audio;
+        L->editGeneration = gen;
+        AlignedLayer::Piece pc;
+        pc.start = a;
+        pc.end = b;
+        pc.data.assign(1, std::vector<float>(static_cast<size_t>(b - a), 0.25f));
+        L->pieces.push_back(std::move(pc));
+        return L;
+    };
+    std::vector<float> buf(256, 0.0f);
+    float* io[1] = {buf.data()};
+    const auto runThrough = [&](std::vector<float>* mid) {
+        for (int64_t p = 0; p < static_cast<int64_t>(tl.frames()); p += 256)
+        {
+            for (int i = 0; i < 256; ++i)
+                buf[static_cast<size_t>(i)] = inputAt(tl, 0, p + i);
+            e.process(io, 1, 256, CaptureTransport{true, true, p}, true);
+            if (mid != nullptr && p >= sec(0.8) && p < sec(0.8) + 256)
+                mid->assign(buf.begin(), buf.end());
+        }
+        for (int i = 0; i < 256; ++i)
+            buf[static_cast<size_t>(i)] = 0.0f;
+        e.process(io, 1, 256, CaptureTransport{false, true, 0}, true);
+    };
+
+    std::vector<float> without;
+    runThrough(&without);
+    REQUIRE(without.size() == 256);
+    CHECK(std::fabs(without[100] - 0.25f) > 1.0e-3f);
+
+    e.publishAlignedLayer(makeLayer(e.core().editGeneration()));
+    runThrough(nullptr); // warm up
+    const long locksBefore = e.rtLockAttempts();
+    g_allocCount = 0;
+    std::vector<float> with;
+    with.reserve(256); // the test's own copy must not count
+    g_countAllocs = true;
+    runThrough(&with);
+    g_countAllocs = false;
+    CHECK(g_allocCount.load() == 0);
+    CHECK(e.rtLockAttempts() == locksBefore);
+    REQUIRE(with.size() == 256);
+    CHECK(std::fabs(with[100] - 0.25f) < 1.0e-6f); // inside the piece the layer plays
+
+    // a layer built for older edits, or for other samples, never plays
+    e.publishAlignedLayer(makeLayer(e.core().editGeneration() - 1));
+    std::vector<float> stale;
+    runThrough(&stale);
+    CHECK(std::fabs(stale[100] - without[100]) < 1.0e-6f);
+    auto other = makeLayer(e.core().editGeneration());
+    auto copy = std::make_shared<AlignedLayer>(*other);
+    copy->sourceKey = std::make_shared<AudioBuffer>(*src.analysis->audio);
+    e.publishAlignedLayer(copy);
+    std::vector<float> foreign;
+    runThrough(&foreign);
+    CHECK(std::fabs(foreign[100] - without[100]) < 1.0e-6f);
+    // withdrawn: back to the ordinary render
+    e.publishAlignedLayer(nullptr);
+    std::vector<float> gone;
+    runThrough(&gone);
+    CHECK(std::fabs(gone[100] - without[100]) < 1.0e-6f);
+    // an edit invalidates a published layer immediately
+    e.publishAlignedLayer(makeLayer(e.core().editGeneration()));
+    REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(notes[0].range, 120.0f)) != 0);
+    std::vector<float> edited;
+    runThrough(&edited);
+    CHECK(std::fabs(edited[100] - 0.25f) > 1.0e-3f);
+}
+
 TEST_CASE("capture_audio_thread_no_alloc_no_lock: process() never allocates, locks or waits", "[capture]")
 {
     TempDir dir;
