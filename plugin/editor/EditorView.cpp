@@ -122,13 +122,18 @@ public:
         auditionSetByUs_ = on;
     }
 
+    bool recoveryAvailable() const override { return core_->recoveryAvailable(); }
+    bool recoveryHasCopy() const override { return core_->hasRecoveryCandidate(); }
+    bool acceptRecovery() override { return core_->acceptRecovery(); }
+    void dismissRecovery() override { core_->dismissRecovery(); }
+
     bool statusIsWarning() override { return core_->offlineRenderFailures() != 0; }
 
     juce::String statusLine() override
     {
         juce::StringArray parts;
         if (core_->recoveryAvailable())
-            parts.add("A newer crash-recovery copy of this session is available");
+            parts.add(recoveryNotice(core_->recoveryReasons(), core_->hasRecoveryCandidate()));
         if (const auto failed = core_->offlineRenderFailures(); failed != 0)
             parts.add("Offline bounce: " + juce::String(static_cast<juce::int64>(failed)) + " block(s) rendered before processing finished");
         return parts.joinIntoString("  |  ");

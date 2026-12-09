@@ -12,6 +12,18 @@
 
 namespace hvda::ui
 {
+/// The status-line text for a recovery offer ("" when there is none): what happened, in the user's terms.
+inline juce::String recoveryNotice(uint32_t reasons, bool hasCopy)
+{
+    if (hasCopy)
+        return "A newer crash-recovery copy of this session is available";
+    if ((reasons & plugin::kRecoveryDecodeFailed) != 0)
+        return "This project's saved edits could not be read; your current edits are kept";
+    if ((reasons & plugin::kRecoveryHashMismatch) != 0)
+        return "A source's audio differs from when this project was saved; your edits are kept";
+    return {};
+}
+
 /// A track is one audio modification (the take the user sees as one lane). Its id is the core's
 /// modification id.
 using TrackId = std::string;
@@ -63,6 +75,15 @@ public:
     virtual bool canAudition() const { return false; }
     virtual bool auditionOriginal() const { return false; }
     virtual void setAuditionOriginal(bool) {}
+
+    /// A newer crash-recovery copy of the session is on offer. Accepting puts the copy's edits on the takes it
+    /// covers (replacing what is live there) and returns false if it could not; dismissing keeps what is
+    /// live. Either one ends the offer. Message thread.
+    virtual bool recoveryAvailable() const { return false; }
+    /// ... and whether there is a copy to restore (the offer can also be only a notice).
+    virtual bool recoveryHasCopy() const { return false; }
+    virtual bool acceptRecovery() { return false; }
+    virtual void dismissRecovery() {}
 
     /// A short line for the status area ("Analysing Vox 1: 43%", recovery notices ...). Empty is fine.
     virtual juce::String statusLine() { return {}; }

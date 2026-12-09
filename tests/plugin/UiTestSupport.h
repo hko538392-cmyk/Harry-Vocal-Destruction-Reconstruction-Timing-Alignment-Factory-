@@ -194,6 +194,21 @@ public:
     bool canAudition() const override { return audition; }
     bool auditionOriginal() const override { return original.load(); }
     void setAuditionOriginal(bool on) override { original.store(on); }
+    bool recoveryAvailable() const override { return recovery.load(); }
+    bool recoveryHasCopy() const override { return recoveryCopy.load(); }
+    bool acceptRecovery() override
+    {
+        accepted.fetch_add(1);
+        recovery.store(false);
+        return true;
+    }
+    void dismissRecovery() override
+    {
+        dismissed.fetch_add(1);
+        recovery.store(false);
+    }
+    std::atomic<bool> recovery{false}, recoveryCopy{true};
+    std::atomic<int> accepted{0}, dismissed{0};
 
     bool audition = true;
     std::atomic<bool> failOutput{false};        ///< readOutput() fails (the core could not read the processed audio)

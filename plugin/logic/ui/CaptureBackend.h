@@ -20,7 +20,7 @@ namespace hvda::ui
 /// plus loading, missing-file, outside-the-capture-range, sample-rate, write-failure and dropped-audio
 /// notices. No action is ever asked of the user beyond
 /// playing the track (No-record rule, amended for this plug-in).
-juce::String captureStatusLine(const plugin::CaptureStatus& st, bool recoveryAvailable, uint64_t offlineFailures);
+juce::String captureStatusLine(const plugin::CaptureStatus& st, const juce::String& recoveryNotice, uint64_t offlineFailures);
 /// "m:ss.s" of a timeline sample position.
 juce::String formatTimelinePosition(int64_t samples, double sampleRate);
 
@@ -56,6 +56,11 @@ public:
         engine_.core().setAuditionOriginal(on);
         auditionSetByUs_ = on;
     }
+
+    bool recoveryAvailable() const override { return engine_.core().recoveryAvailable(); }
+    bool recoveryHasCopy() const override { return engine_.core().hasRecoveryCandidate(); }
+    bool acceptRecovery() override { return engine_.core().acceptRecovery(); }
+    void dismissRecovery() override { engine_.core().dismissRecovery(); }
 
     juce::String statusLine() override;
     bool statusIsWarning() override;

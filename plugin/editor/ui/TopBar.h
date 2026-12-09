@@ -20,11 +20,13 @@ public:
 
 private:
     void showSettings();
+    void showRecovery();
     Workspace& ws_;
     FlatButton stack_{"Stack", FlatButton::Style::Tab}, pitch_{"Edit", FlatButton::Style::Tab};
     FlatButton undo_{"Undo"}, redo_{"Redo"};
     FlatButton abA_{"A  Original", FlatButton::Style::Cap, Theme::ok}, abB_{"B  Processed"};
+    FlatButton recovery_{"Recovery"}; ///< only while the backend has a crash-recovery copy on offer
     FlatButton settings_{"Settings"};
-    bool showAB_ = false;
+    bool showAB_ = false, showRecovery_ = false;
 };
 } // namespace hvda::ui

@@ -25,6 +25,9 @@ struct IdRemaps
 {
     IdRemap modification;
     IdRemap source;
+    /// Restoring into a group that has live, edited members normally keeps the live edits; true makes the
+    /// restored edits replace them (accepting a recovery copy).
+    bool replaceLiveEdits = false;
 };
 
 struct ModificationState

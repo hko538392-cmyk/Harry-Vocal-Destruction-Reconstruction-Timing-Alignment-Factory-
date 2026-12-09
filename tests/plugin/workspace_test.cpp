@@ -566,7 +566,7 @@ TEST_CASE("logic_status_line_reports_loading_out_of_range_and_timeline_positions
 
     // a restore is loading: no "play the track" prompt yet
     st.loading = true;
-    juce::String line = captureStatusLine(st, false, 0);
+    juce::String line = captureStatusLine(st, {}, 0);
     CHECK(line.contains("Loading the captured audio"));
     CHECK_FALSE(line.contains("Play the track once"));
 
@@ -575,7 +575,7 @@ TEST_CASE("logic_status_line_reports_loading_out_of_range_and_timeline_positions
     st.timelineOrigin = 9 * 48000;
     st.outOfRange = true;
     st.outOfRangeAt = 13 * 48000 + 24000;
-    line = captureStatusLine(st, false, 0);
+    line = captureStatusLine(st, {}, 0);
     CHECK(line.contains("Playback at 0:13.5 is outside the capture range (0:09.0-0:13.0)"));
     CHECK_FALSE(line.contains("Play the track once"));
 
@@ -587,7 +587,7 @@ TEST_CASE("logic_status_line_reports_loading_out_of_range_and_timeline_positions
     s.end = 2 * 48000;
     s.state = plugin::SpanState::Ready;
     st.spans.push_back(s);
-    line = captureStatusLine(st, false, 0);
+    line = captureStatusLine(st, {}, 0);
     CHECK(line.contains("0:10.0-0:11.0 ready"));
 }
 
@@ -651,4 +651,77 @@ TEST_CASE("logic_backend_shows_the_host_track_name", "[workspace][capture]")
     const auto named = be.generation();
     be.setTrackName("Lead Vox");
     CHECK(be.generation() == named);
+}
+
+TEST_CASE("workspace_recovery_offer_is_answered_from_the_top_bar", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.set({FakeBackend::track("vox1", 20.0, true)});
+    Workspace ws;
+    ws.setSize(900, 560); // the smallest the editor window can be
+    ws.setBackend(&be);
+    REQUIRE(pumpUntil([&] { return settled(ws); }));
+
+    auto* rec = findButton(ws, "Recovery");
+    REQUIRE(rec != nullptr);
+    CHECK_FALSE(rec->isVisible()); // nothing on offer, nothing shown
+    be.recovery = true;
+    ws.refresh();
+    CHECK(rec->isVisible());
+    for (const char* other : {"Undo", "Redo", "A  Original", "B  Processed", "Settings", "Stack", "Edit"})
+        CHECK_FALSE(rec->getBounds().intersects(findButton(ws, other)->getBounds()));
+
+    SECTION("restore")
+    {
+        CHECK(ws.acceptRecovery());
+        CHECK(be.accepted.load() == 1);
+        CHECK_FALSE(rec->isVisible());
+    }
+    SECTION("keep what is live")
+    {
+        ws.dismissRecovery();
+        CHECK(be.dismissed.load() == 1);
+        CHECK(be.accepted.load() == 0);
+        CHECK_FALSE(rec->isVisible());
+    }
+}
+
+TEST_CASE("workspace_recovery_menu_only_offers_restore_when_there_is_a_copy", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.set({FakeBackend::track("vox1", 20.0, true)});
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    be.recovery = true;
+    const auto enabled = [&](int id) {
+        const juce::PopupMenu menu = ws.recoveryMenu(); // the iterator only references it
+        juce::PopupMenu::MenuItemIterator it(menu);
+        while (it.next())
+            if (it.getItem().itemID == id)
+                return it.getItem().isEnabled;
+        return false;
+    };
+    be.recoveryCopy = true;
+    CHECK(enabled(1));
+    CHECK(enabled(2));
+    be.recoveryCopy = false; // an unreadable project or changed audio: nothing to restore
+    CHECK_FALSE(enabled(1));
+    CHECK(enabled(2));
+}
+
+TEST_CASE("workspace_recovery_notice_says_what_happened", "[workspace]")
+{
+    using namespace hvda::plugin;
+    CHECK(recoveryNotice(kRecoveryNone, false).isEmpty());
+    CHECK(recoveryNotice(kRecoveryMirrorNewer, true).contains("newer crash-recovery copy"));
+    CHECK(recoveryNotice(kRecoveryDecodeFailed | kRecoveryMirrorNewer, true).contains("newer crash-recovery copy"));
+    const auto unreadable = recoveryNotice(kRecoveryDecodeFailed, false);
+    CHECK(unreadable.contains("could not be read"));
+    CHECK_FALSE(unreadable.contains("crash-recovery copy"));
+    const auto changed = recoveryNotice(kRecoveryHashMismatch, false);
+    CHECK(changed.contains("audio"));
+    CHECK_FALSE(changed.contains("crash-recovery copy"));
 }

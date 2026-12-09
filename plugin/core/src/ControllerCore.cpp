@@ -857,6 +857,7 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
         // Keep whatever edits are live; offer the mirror.
         std::lock_guard<std::mutex> lk(mu_);
         recoveryReasons_ |= kRecoveryDecodeFailed;
+        mirrorLookupPending_ = mirror_ != nullptr && !mapping.filtered; // no key in the blob: look it up later
         rep.reasons = recoveryReasons_;
         rep.recoveryAvailable = true;
         return rep;
@@ -907,6 +908,8 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
             }
         }
         // A filtered restore imports objects from another document: its key names that document's mirror.
+        if (!mapping.filtered)
+            mirrorLookupPending_ = false; // this blob carries the key
         if (!mapping.filtered && !keyIsZero(st.sessionKey))
             sessionKey_ = st.sessionKey;
         if (!mapping.filtered)
@@ -962,6 +965,12 @@ uint32_t ControllerCore::recoveryReasons() const
     return recoveryReasons_;
 }
 
+bool ControllerCore::hasRecoveryCandidate() const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    return recoveryCandidate_.has_value();
+}
+
 std::optional<SessionState> ControllerCore::recoveryCandidate() const
 {
     std::lock_guard<std::mutex> lk(mu_);
@@ -994,6 +1003,7 @@ bool ControllerCore::acceptRecovery()
             auto it = recoverySrcMap_.find(id);
             return it != recoverySrcMap_.end() ? it->second : id;
         };
+        remaps.replaceLiveEdits = true; // the user chose the copy over what is live, edits shared with clones too
         model_.restore(cand, remaps, [&](const std::string& id) { return liveMod(id) != nullptr; });
         // Past the mirror's revision: once saved, this mirror state is no longer "newer".
         model_.advanceRevisionTo(std::max(cand.revision, recoveryRevision_) + 1);
@@ -1023,6 +1033,7 @@ void ControllerCore::dismissRecovery()
         mirrorDirty_ = true;
     }
     recoveryReasons_ = kRecoveryNone;
+    mirrorLookupPending_ = false; // a copy not found yet is dismissed with the rest
     recoveryCandidate_.reset();
     recoveryModMap_.clear();
     recoverySrcMap_.clear();
@@ -1042,8 +1053,40 @@ std::optional<SessionState> ControllerCore::takeMirrorSnapshotLocked()
     return snapshotLocked({});
 }
 
+void ControllerCore::resolveMirrorLookup()
+{
+    std::array<uint8_t, 16> key{};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!mirrorLookupPending_ || !mirror_ || !sessionKey_)
+            return;
+        key = *sessionKey_;
+        mirrorLookupPending_ = false;
+    }
+    auto latest = mirror_->recover(key);
+    if (!latest || latest->modifications.empty())
+        return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (recoveryCandidate_)
+        return; // a restore since then already put one on offer
+    // There was no blob to ask the host's restore filter about, so archived ids are taken as live ids.
+    recoveryModMap_.clear();
+    recoverySrcMap_.clear();
+    for (const auto& m : latest->modifications)
+    {
+        if (mods_.count(m.modPersistentId) != 0)
+            recoveryModMap_[m.modPersistentId] = m.modPersistentId;
+        if (sources_.count(m.sourcePersistentId) != 0)
+            recoverySrcMap_[m.sourcePersistentId] = m.sourcePersistentId;
+    }
+    recoveryRevision_ = latest->revision;
+    recoveryCandidate_ = std::move(latest);
+    recoveryReasons_ |= kRecoveryMirrorNewer;
+}
+
 void ControllerCore::tick()
 {
+    resolveMirrorLookup();
     std::optional<SessionState> st;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1060,6 +1103,7 @@ void ControllerCore::tick()
 
 void ControllerCore::flushMirror()
 {
+    resolveMirrorLookup();
     std::optional<SessionState> st;
     {
         std::lock_guard<std::mutex> lk(mu_);

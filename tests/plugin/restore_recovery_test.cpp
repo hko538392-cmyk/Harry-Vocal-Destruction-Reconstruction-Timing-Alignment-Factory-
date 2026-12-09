@@ -290,3 +290,130 @@ TEST_CASE("doc_controller_empty_mirror_not_offered: a mirror with nothing in it 
     CHECK_FALSE(rep.recoveryAvailable);
     CHECK_FALSE(core.recoveryCandidate().has_value());
 }
+
+TEST_CASE("doc_controller_accept_recovery_replaces_edits_shared_with_a_clone", "[plugin]")
+{
+    // Two takes share one edit list. The saved project has 1 edit on it, the newer mirror 4.
+    TempDir dir;
+    const std::array<uint8_t, 16> key{4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5};
+    SessionState blobState;
+    blobState.schemaVersion = kSchemaVersion;
+    blobState.revision = 5;
+    blobState.sessionKey = key;
+    EditList one, four;
+    one.append(setNote({100, 900}, 120.0f));
+    for (int i = 0; i < 4; ++i)
+        four.append(setNote({100 + 1000 * i, 900 + 1000 * i}, 50.0f * static_cast<float>(i + 1)));
+    blobState.modifications.push_back({"mod-a", "src", "g1", one});
+    blobState.modifications.push_back({"mod-b", "src", "g1", one});
+    SessionState mirrorState = blobState;
+    mirrorState.revision = 9;
+    mirrorState.modifications[0].edits = four;
+    mirrorState.modifications[1].edits = four;
+    {
+        PosixFileSystem fs;
+        SteadyClock clock;
+        SessionMirror mirror(dir.path, fs, clock);
+        mirror.noteChanged(mirrorState);
+        mirror.flushNow();
+    }
+    const auto blob = encode(blobState);
+
+    ControllerCore::Config cfg;
+    cfg.mirrorRoot = dir.path;
+    ControllerCore core(cfg);
+    auto audio = phrase(48000.0);
+    core.sourceCreated(descFor("src", *audio));
+    core.modificationCreated("mod-a", "src", std::nullopt);
+    core.modificationCreated("mod-b", "src", std::string("mod-a"));
+    REQUIRE(core.restore(blob.data(), blob.size(), {}).recoveryAvailable);
+    REQUIRE(opsOf(*core.snapshot(), "mod-a") == 1);
+
+    REQUIRE(core.acceptRecovery());
+    const auto st = core.snapshot();
+    CHECK(opsOf(*st, "mod-a") == 4);
+    CHECK(opsOf(*st, "mod-b") == 4);
+    CHECK_FALSE(core.recoveryAvailable());
+}
+
+TEST_CASE("doc_controller_unreadable_blob_offers_the_mirror: the session key comes from the sources", "[plugin]")
+{
+    TempDir dir;
+    ControllerCore::Config cfg;
+    cfg.mirrorRoot = dir.path;
+    auto audio = phrase(48000.0);
+
+    std::vector<uint8_t> blob;
+    {
+        ControllerCore core(cfg);
+        core.sourceCreated(descFor("src", *audio));
+        core.modificationCreated("mod-1", "src", std::nullopt);
+        load(core, "src", audio);
+        core.applyEdit("mod-1", setNote({6000, 20000}, 100.0f));
+        core.corruptNextStore();
+        blob = core.store();
+        core.flushMirror();
+    }
+
+    ControllerCore core(cfg);
+    core.sourceCreated(descFor("src", *audio));
+    core.modificationCreated("mod-1", "src", std::nullopt);
+    const RestoreReport rep = core.restore(blob.data(), blob.size(), {});
+    REQUIRE((rep.reasons & kRecoveryDecodeFailed) != 0);
+    CHECK(opsOf(*core.snapshot(), "mod-1") == 0);
+
+    load(core, "src", audio); // the key is known once the source is hashed
+    core.tick();
+    REQUIRE(core.recoveryCandidate().has_value());
+    REQUIRE(core.acceptRecovery());
+    CHECK(opsOf(*core.snapshot(), "mod-1") == 1);
+    CHECK_FALSE(core.recoveryAvailable());
+}
+
+TEST_CASE("doc_controller_dismissed_unreadable_blob_offer_does_not_return", "[plugin]")
+{
+    TempDir dir;
+    ControllerCore::Config cfg;
+    cfg.mirrorRoot = dir.path;
+    auto audio = phrase(48000.0);
+    std::vector<uint8_t> blob;
+    {
+        ControllerCore core(cfg);
+        core.sourceCreated(descFor("src", *audio));
+        core.modificationCreated("mod-1", "src", std::nullopt);
+        load(core, "src", audio);
+        core.applyEdit("mod-1", setNote({6000, 20000}, 100.0f));
+        core.corruptNextStore();
+        blob = core.store();
+        core.flushMirror();
+    }
+
+    ControllerCore core(cfg);
+    core.sourceCreated(descFor("src", *audio));
+    core.modificationCreated("mod-1", "src", std::nullopt);
+    REQUIRE((core.restore(blob.data(), blob.size(), {}).reasons & kRecoveryDecodeFailed) != 0);
+    core.dismissRecovery(); // before the sources are hashed: nothing to restore from yet
+    load(core, "src", audio);
+    core.tick();
+    CHECK_FALSE(core.recoveryCandidate().has_value());
+    CHECK_FALSE(core.recoveryAvailable());
+}
+
+TEST_CASE("doc_controller_has_recovery_candidate_only_with_a_mirror_state", "[plugin]")
+{
+    MirrorFixture fx("mod-1", "src-A");
+    auto audio = phrase(48000.0);
+    ControllerCore core(fx.config());
+    core.sourceCreated(descFor("src-A", *audio));
+    core.modificationCreated("mod-1", "src-A", std::nullopt);
+    CHECK_FALSE(core.hasRecoveryCandidate());
+    REQUIRE(core.restore(fx.blob.data(), fx.blob.size(), {}).recoveryAvailable);
+    CHECK(core.hasRecoveryCandidate());
+    REQUIRE(core.acceptRecovery());
+    CHECK_FALSE(core.hasRecoveryCandidate());
+
+    ControllerCore unreadable({});
+    const std::vector<uint8_t> junk(40, 0x5A);
+    REQUIRE(unreadable.restore(junk.data(), junk.size(), {}).recoveryAvailable);
+    CHECK_FALSE(unreadable.hasRecoveryCandidate()); // offered, but nothing to restore
+}

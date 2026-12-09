@@ -243,6 +243,9 @@ public:
     RestoreReport restore(const uint8_t* data, size_t size, const RestoreMapping& mapping);
     bool recoveryAvailable() const;
     uint32_t recoveryReasons() const;
+    /// True when a mirror state is on offer to accept (recoveryAvailable() may be true without one: an
+    /// unreadable blob or a changed source offers nothing to restore).
+    bool hasRecoveryCandidate() const;
     /// The mirror state on offer (captured at restore time, so later mirror writes cannot lose it).
     std::optional<SessionState> recoveryCandidate() const;
     /// Applies the recovery candidate through the same archive-id mapping as the restore that offered
@@ -352,6 +355,9 @@ private:
     void refreshGroupLocked(const std::string& modId, int64_t a, int64_t b, bool whole);
     std::shared_ptr<const PitchMap> pitchMapLocked(const std::string& modId, const AnalysedSource& an) const;
     void updateSessionKeyLocked();
+    /// After an unreadable host blob the session key is only known once the sources are hashed: then (never
+    /// holding the lock across disk I/O, and before any mirror write) looks up the crash mirror and offers it.
+    void resolveMirrorLookup();
     void recomputeSilencedLocked();
     std::map<uint64_t, std::vector<std::string>> mixScopes_; ///< guarded by mu_
     uint64_t nextMixSession_ = 0;
@@ -383,6 +389,7 @@ private:
     std::atomic<uint64_t> offlineFailures_{0};
     bool corruptNextStore_ = false;
     bool mirrorDirty_ = false;
+    bool mirrorLookupPending_ = false; ///< see resolveMirrorLookup()
     std::atomic<bool> auditionOriginal_{false};
     mutable std::atomic<uint64_t> uiGeneration_{1};
 
