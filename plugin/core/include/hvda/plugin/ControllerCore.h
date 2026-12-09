@@ -359,6 +359,7 @@ private:
     void notifyMod(const std::string& id) const;
     void reclaimAll();
     std::optional<SessionState> snapshotLocked(const std::function<bool(const std::string&)>& include) const;
+    std::optional<SessionState> takeMirrorSnapshotLocked(); ///< the state to mirror, if it has unmirrored changes
 
     Config cfg_;
     std::unique_ptr<FileSystem> ownFs_;

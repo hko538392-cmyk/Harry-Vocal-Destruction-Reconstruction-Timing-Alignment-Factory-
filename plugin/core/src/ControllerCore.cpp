@@ -687,8 +687,12 @@ std::shared_ptr<ModHandle> ControllerCore::modificationCreated(const std::string
 void ControllerCore::modificationDestroyed(const std::string& modId)
 {
     std::shared_ptr<ModHandle> h;
+    std::optional<SessionState> unmirrored;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        // A host also destroys every modification to close a document, so a destruction is never a reason
+        // to write the mirror: only what was still unmirrored before it goes there.
+        unmirrored = takeMirrorSnapshotLocked();
         model_.onModificationDestroyed(modId);
         auto it = mods_.find(modId);
         if (it != mods_.end())
@@ -696,8 +700,9 @@ void ControllerCore::modificationDestroyed(const std::string& modId)
             h = it->second;
             mods_.erase(it);
         }
-        mirrorDirty_ = true;
     }
+    if (unmirrored)
+        mirror_->noteChanged(*unmirrored);
     if (h)
     {
         h->render_.publish(nullptr);
@@ -864,11 +869,12 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
     bool mirrorNewer = false;
     if (mirror_ && !keyIsZero(st.sessionKey))
     {
-        const auto mrev = mirror_->latestRevision(st.sessionKey);
-        if (mrev && *mrev > st.revision)
+        auto latest = mirror_->recover(st.sessionKey);
+        // An empty mirror has nothing to recover (earlier builds wrote one on every close).
+        if (latest && latest->revision > st.revision && !latest->modifications.empty())
         {
             mirrorNewer = true;
-            candidate = mirror_->recover(st.sessionKey);
+            candidate = std::move(latest);
         }
     }
 
@@ -1028,16 +1034,20 @@ void ControllerCore::corruptNextStore()
     corruptNextStore_ = true;
 }
 
+std::optional<SessionState> ControllerCore::takeMirrorSnapshotLocked()
+{
+    if (!mirror_ || !mirrorDirty_ || !sessionKey_)
+        return std::nullopt;
+    mirrorDirty_ = false;
+    return snapshotLocked({});
+}
+
 void ControllerCore::tick()
 {
     std::optional<SessionState> st;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (mirror_ && mirrorDirty_ && sessionKey_)
-        {
-            st = snapshotLocked({});
-            mirrorDirty_ = false;
-        }
+        st = takeMirrorSnapshotLocked();
     }
     if (mirror_)
     {
@@ -1053,11 +1063,7 @@ void ControllerCore::flushMirror()
     std::optional<SessionState> st;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (mirror_ && mirrorDirty_ && sessionKey_)
-        {
-            st = snapshotLocked({});
-            mirrorDirty_ = false;
-        }
+        st = takeMirrorSnapshotLocked();
     }
     if (mirror_)
     {
