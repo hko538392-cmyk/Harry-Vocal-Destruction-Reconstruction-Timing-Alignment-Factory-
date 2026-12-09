@@ -225,3 +225,68 @@ TEST_CASE("doc_controller_recovery_not_reoffered: after dismiss or accept, save-
     CHECK_FALSE(reopened.recoveryAvailable());
     CHECK(opsOf(*reopened.snapshot(), "mod-1") == (accept ? 4u : 1u));
 }
+
+TEST_CASE("doc_controller_close_keeps_mirrored_edits: closing a document is not a newer, empty state", "[plugin]")
+{
+    TempDir dir;
+    ControllerCore::Config cfg;
+    cfg.mirrorRoot = dir.path;
+    auto audio = phrase(48000.0);
+    const bool alreadyMirrored = GENERATE(false, true);
+    INFO((alreadyMirrored ? "edit already mirrored" : "edit not yet mirrored"));
+
+    std::vector<uint8_t> saved;
+    {
+        ControllerCore core(cfg);
+        core.sourceCreated(descFor("src", *audio));
+        core.modificationCreated("mod-1", "src", std::nullopt);
+        core.modificationCreated("mod-2", "src", std::nullopt);
+        load(core, "src", audio);
+        core.applyEdit("mod-1", setNote({6000, 20000}, 100.0f));
+        saved = core.store();
+        if (alreadyMirrored)
+            core.flushMirror();
+        // An ARA host empties the document before it destroys the controller.
+        core.modificationDestroyed("mod-1");
+        core.modificationDestroyed("mod-2");
+        core.sourceDestroyed("src");
+    }
+
+    PosixFileSystem fs;
+    SteadyClock clock;
+    const SessionMirror mirror(dir.path, fs, clock);
+    const auto mirrored = mirror.recover(decode(saved).state->sessionKey);
+    REQUIRE(mirrored);
+    CHECK(mirrored->modifications.size() == 2);
+    CHECK(opsOf(*mirrored, "mod-1") == 1);
+
+    ControllerCore reopened(cfg);
+    reopened.sourceCreated(descFor("src", *audio));
+    reopened.modificationCreated("mod-1", "src", std::nullopt);
+    reopened.modificationCreated("mod-2", "src", std::nullopt);
+    CHECK_FALSE(reopened.restore(saved.data(), saved.size(), {}).recoveryAvailable);
+}
+
+TEST_CASE("doc_controller_empty_mirror_not_offered: a mirror with nothing in it is not a recovery", "[plugin]")
+{
+    // Earlier builds wrote one of these on every close.
+    MirrorFixture fx("mod-1", "src-A");
+    SessionState empty;
+    empty.schemaVersion = kSchemaVersion;
+    empty.revision = 20;
+    empty.sessionKey = fx.key;
+    PosixFileSystem fs;
+    SteadyClock clock;
+    SessionMirror mirror(fx.dir.path, fs, clock);
+    mirror.noteChanged(empty);
+    mirror.flushNow();
+
+    auto audio = phrase(48000.0);
+    ControllerCore core(fx.config());
+    core.sourceCreated(descFor("src-A", *audio));
+    core.modificationCreated("mod-1", "src-A", std::nullopt);
+    const RestoreReport rep = core.restore(fx.blob.data(), fx.blob.size(), {});
+    CHECK(rep.applied);
+    CHECK_FALSE(rep.recoveryAvailable);
+    CHECK_FALSE(core.recoveryCandidate().has_value());
+}
