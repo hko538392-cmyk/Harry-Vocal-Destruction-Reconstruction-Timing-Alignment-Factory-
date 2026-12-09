@@ -133,7 +133,7 @@ public:
     {
         juce::StringArray parts;
         if (core_->recoveryAvailable())
-            parts.add(recoveryNotice(core_->recoveryReasons(), core_->hasRecoveryCandidate()));
+            parts.add(ui::recoveryNotice(core_->recoveryReasons(), core_->hasRecoveryCandidate()));
         if (const auto failed = core_->offlineRenderFailures(); failed != 0)
             parts.add("Offline bounce: " + juce::String(static_cast<juce::int64>(failed)) + " block(s) rendered before processing finished");
         return parts.joinIntoString("  |  ");
