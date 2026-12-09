@@ -69,6 +69,20 @@ struct SyncStatus
 /// untouched (TD-PSOLA on the analysis' marks). Pure; allocates; render worker only.
 AudioBuffer renderWarpedSpan(const AnalysedSource& an, const TimeMap& map, int64_t outStart, int64_t outEnd);
 
+/// The plug-in's saved state: the engine blob (session key, capture references, edits) plus this
+/// instance's sync settings. A state saved before sync existed is the bare engine blob; it still loads.
+std::vector<uint8_t> wrapPluginState(const std::vector<uint8_t>& engine, const std::vector<uint8_t>& sync);
+struct UnwrappedState
+{
+    bool ok = false; ///< false: a wrapper that does not parse (nothing to restore)
+    const uint8_t* engine = nullptr;
+    size_t engineSize = 0;
+    const uint8_t* sync = nullptr; ///< empty for a legacy blob
+    size_t syncSize = 0;
+};
+/// Views into `data` (valid while it is). Never throws; never reads outside [data, data + size).
+UnwrappedState unwrapPluginState(const uint8_t* data, size_t size);
+
 class VocalSync
 {
 public:

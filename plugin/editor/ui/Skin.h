@@ -33,6 +33,9 @@ public:
 
     void drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float startAngle, float endAngle,
                           juce::Slider& s) override;
+    /// A thin recessed groove with a coral fill to the value and a small round cap (Tightness / Feel).
+    void drawLinearSlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float minPos, float maxPos, juce::Slider::SliderStyle style,
+                          juce::Slider& s) override;
     juce::Label* createSliderTextBox(juce::Slider& s) override;
     juce::Font getPopupMenuFont() override { return Theme::din(13.0f); }
 
