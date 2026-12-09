@@ -590,3 +590,65 @@ TEST_CASE("logic_status_line_reports_loading_out_of_range_and_timeline_positions
     line = captureStatusLine(st, false, 0);
     CHECK(line.contains("0:10.0-0:11.0 ready"));
 }
+
+TEST_CASE("workspace_layout_holds_from_900x560_to_3840x2400", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    std::vector<TrackSnapshot> ts;
+    for (int i = 0; i < 8; ++i)
+        ts.push_back(FakeBackend::track("t" + std::to_string(i), 10.0, true, i));
+    be.set(ts);
+    Workspace ws;
+    ws.setBackend(&be);
+    REQUIRE(pumpUntil([&] { return settled(ws); }));
+    const juce::String longPeers = "Peers: 3 (same process 1, other process 2): Lead [9.2 s], Dbl L [read failed: open: Operation not "
+                                   "permitted] heartbeat-write-error=\"rename: Operation not permitted\" skipped-stale=2(41.0s)";
+    for (const auto& peers : {juce::String(), longPeers})
+        for (const auto size : {juce::Point<int>(900, 560), juce::Point<int>(1100, 700), juce::Point<int>(3840, 2400)})
+            for (const auto mode : {Workspace::Mode::Stack, Workspace::Mode::Pitch})
+            {
+                ws.setSize(size.x, size.y);
+                ws.setMode(mode);
+                ws.setPeerStatus(peers);
+                INFO(size.x << "x" << size.y);
+                const auto f = ws.frame();
+                const auto window = ws.getLocalBounds();
+                for (const auto& r : {f.screen, f.panel, f.status})
+                    CHECK(window.contains(r));
+                CHECK_FALSE(f.screen.intersects(f.panel));
+                CHECK_FALSE(f.screen.intersects(f.status));
+                CHECK(f.editor.getHeight() >= 150); // the note editor stays usable
+                CHECK(f.lanes.getHeight() >= Workspace::kCompactRowH);
+                CHECK(f.lanes.getBottom() == f.editorHeader.getY());
+                CHECK(f.editor.getBottom() == f.screen.getBottom());
+                // the top bar's controls neither overlap nor leave the window
+                std::vector<juce::Rectangle<int>> keys;
+                for (const char* name : {"Stack", "Edit", "Undo", "Redo", "A  Original", "B  Processed", "Settings"})
+                {
+                    auto* b = findButton(ws, name);
+                    REQUIRE(b != nullptr);
+                    const auto r = ws.getLocalArea(b, b->getLocalBounds()).reduced(3);
+                    CHECK(window.contains(r));
+                    for (const auto& other : keys)
+                        CHECK_FALSE(r.intersects(other));
+                    keys.push_back(r);
+                }
+            }
+}
+
+TEST_CASE("logic_backend_shows_the_host_track_name", "[workspace][capture]")
+{
+    Juce j;
+    hvda::test::TempDir dir;
+    plugin::CaptureEngine::Config cfg;
+    cfg.capturesRoot = dir.path;
+    plugin::CaptureEngine engine(cfg);
+    CaptureBackend be(engine);
+    const auto before = be.generation();
+    be.setTrackName("Lead Vox");
+    CHECK(be.generation() != before); // the workspace refreshes
+    const auto named = be.generation();
+    be.setTrackName("Lead Vox");
+    CHECK(be.generation() == named);
+}

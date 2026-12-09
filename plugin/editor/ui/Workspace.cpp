@@ -3,6 +3,7 @@
 #include "Inspector.h"
 #include "LaneView.h"
 #include "PianoRoll.h"
+#include "StatusBar.h"
 #include "Theme.h"
 #include "Timeline.h"
 #include "TopBar.h"
@@ -15,16 +16,26 @@ namespace hvda::ui
 {
 Workspace::Workspace()
 {
+    setLookAndFeel(&lookAndFeel_);
     topBar_ = std::make_unique<TopBar>(*this);
     headers_ = std::make_unique<TrackHeaders>(*this);
     ruler_ = std::make_unique<Timeline>(*this);
     roll_ = std::make_unique<PianoRoll>(*this);
     inspector_ = std::make_unique<Inspector>(*this);
+    statusBar_ = std::make_unique<StatusBar>();
+    laneHolder_.setInterceptsMouseClicks(false, true);
     addAndMakeVisible(*topBar_);
-    addAndMakeVisible(*headers_);
-    addAndMakeVisible(*ruler_);
+    laneHolder_.setOpaque(true); // the lanes fill it exactly
+    addChildComponent(laneHolder_);
+    addChildComponent(*headers_);
+    addChildComponent(*ruler_);
     addChildComponent(*roll_);
-    addChildComponent(*inspector_);
+    addAndMakeVisible(*inspector_);
+    addAndMakeVisible(*statusBar_);
+    // The panels around the screen change rarely: keep them as bitmaps while the screen repaints.
+    topBar_->setBufferedToImage(true);
+    inspector_->setBufferedToImage(true);
+    statusBar_->setBufferedToImage(true);
     setOpaque(true);
     setSize(1100, 700);
 }
@@ -34,6 +45,7 @@ Workspace::~Workspace()
     stopTimer();
     cancel_->store(true);
     pool_.removeAllJobs(true, 20000);
+    setLookAndFeel(nullptr);
 }
 
 void Workspace::setBackend(WorkspaceBackend* backend)
@@ -58,7 +70,11 @@ void Workspace::setBackend(WorkspaceBackend* backend)
         startTimerHz(30);
     }
     else
+    {
+        status_.clear();
         syncChildren();
+        updateStatusBar();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -87,10 +103,9 @@ void Workspace::focusTrack(const TrackId& id)
 
 void Workspace::selectTrack(const TrackId& id)
 {
-    if (find(id) == nullptr || selected_ == id)
+    if (find(id) == nullptr || (selected_ == id && focused_ == id))
         return;
-    selected_ = id;
-    notifyViewChanged();
+    focusTrack(id);
 }
 
 void Workspace::setExpanded(const TrackId& id, bool on)
@@ -126,6 +141,7 @@ TrackModel* Workspace::find(const TrackId& id) const
 void Workspace::notifyViewChanged()
 {
     topBar_->refreshState();
+    headers_->refreshState();
     inspector_->refreshState();
     repaint();
 }
@@ -159,7 +175,7 @@ TimeAxis Workspace::timeMap() const
     m.viewStart = timeline_.viewStart;
     m.viewEnd = std::max(timeline_.viewEnd, timeline_.viewStart + 1);
     m.x0 = kGutter;
-    m.x1 = std::max(kGutter + 1, contentWidth());
+    m.x1 = std::max(kGutter + 1, contentWidth() - kTimePad);
     return m;
 }
 
@@ -169,20 +185,22 @@ void Workspace::setTimeline(const TimelineState& t)
     if (timeline_.viewEnd <= timeline_.viewStart)
         timeline_.viewEnd = timeline_.viewStart + 1;
     userSetView_ = true;
-    repaint();
-    for (auto& l : lanes_)
-        l->repaint();
-    roll_->repaint();
-    ruler_->repaint();
+    repaintTimeViews();
 }
 
 void Workspace::setCursor(int64_t s)
 {
     timeline_.cursor = s;
+    repaintTimeViews();
+}
+
+void Workspace::repaintTimeViews()
+{
     for (auto& l : lanes_)
         l->repaint();
     roll_->repaint();
     ruler_->repaint();
+    repaint(frame().editorHeader); // the playhead crosses it
 }
 
 void Workspace::zoom(double factor)
@@ -246,7 +264,7 @@ void Workspace::wheel(const juce::MouseEvent& e, const juce::MouseWheelDetails& 
 
 void Workspace::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
-    wheel(e, w, mode_ == Mode::Pitch);
+    wheel(e, w, e.getEventRelativeTo(this).y >= frame().editorHeader.getY());
 }
 
 void Workspace::mouseMagnify(const juce::MouseEvent&, float scaleFactor)
@@ -258,19 +276,55 @@ void Workspace::mouseMagnify(const juce::MouseEvent&, float scaleFactor)
 // ---------------------------------------------------------------------------------------------
 // layout
 
+juce::Rectangle<int> Workspace::screenBounds() const
+{
+    const bool wide = getWidth() >= 1000;
+    const int margin = wide ? 28 : 18, panelW = wide ? 234 : 216, gap = wide ? 20 : 18;
+    return {margin, kTopBarH, std::max(kGutter + 2, getWidth() - 2 * margin - gap - panelW),
+            std::max(kRulerH + kEditorHeaderH, getHeight() - kTopBarH - statusH_)};
+}
+
+int Workspace::measureStatusHeight() const
+{
+    return statusBar_->heightFor(getWidth() - 2 * (getWidth() >= 1000 ? 28 : 18));
+}
+
 int Workspace::contentWidth() const
 {
-    return std::max(kGutter + 1, getWidth() - kHeaderW - (mode_ == Mode::Pitch ? kInspectorW : 0));
+    return screenBounds().getWidth();
+}
+
+int Workspace::laneCap() const
+{
+    const int room = std::max(0, screenBounds().getHeight() - kRulerH - kEditorHeaderH);
+    return mode_ == Mode::Pitch ? room * 3 / 10 : room / 2;
 }
 
 int Workspace::laneAreaHeight() const
 {
-    return std::max(0, getHeight() - kTopBarH - kRulerH);
+    return std::min(rowsTotalHeight(), laneCap());
+}
+
+Workspace::Frame Workspace::frame() const
+{
+    Frame f;
+    const bool wide = getWidth() >= 1000;
+    f.margin = wide ? 28 : 18;
+    f.screen = screenBounds();
+    auto s = f.screen;
+    f.ruler = s.removeFromTop(kRulerH);
+    f.lanes = s.removeFromTop(laneAreaHeight());
+    f.editorHeader = s.removeFromTop(kEditorHeaderH);
+    f.editor = s;
+    const int panelX = f.screen.getRight() + (wide ? 20 : 18);
+    f.panel = {panelX, kTopBarH, getWidth() - f.margin - panelX, f.screen.getHeight()};
+    f.status = {f.margin, f.screen.getBottom() + 8, getWidth() - 2 * f.margin, getHeight() - f.screen.getBottom() - 8};
+    return f;
 }
 
 juce::Rectangle<int> Workspace::laneArea() const
 {
-    return {kHeaderW, kTopBarH + kRulerH, contentWidth(), laneAreaHeight()};
+    return frame().lanes;
 }
 
 std::vector<Workspace::Row> Workspace::rowLayout() const
@@ -282,12 +336,13 @@ std::vector<Workspace::Row> Workspace::rowLayout() const
     {
         for (int i = 0; i < n; ++i)
         {
-            rows.push_back({y, kPitchRowH});
-            y += kPitchRowH;
+            rows.push_back({y, kCompactRowH});
+            y += kCompactRowH;
         }
         return rows;
     }
-    const int base = std::clamp(laneAreaHeight() / std::max(1, n), 64, 120);
+    const int tallest = std::clamp(screenBounds().getHeight() / 8, 74, 150); // big windows get taller lanes
+    const int base = std::clamp(laneCap() / std::max(1, n), 46, tallest);
     for (const auto& t : tracks_)
     {
         const int h = t->expanded ? base * 2 : base;
@@ -325,53 +380,131 @@ void Workspace::resized()
 
 void Workspace::layoutAll()
 {
-    auto b = getLocalBounds();
-    topBar_->setBounds(b.removeFromTop(kTopBarH));
+    statusH_ = measureStatusHeight();
     clampScroll();
-    const auto area = laneArea();
-    ruler_->setBounds(area.getX(), kTopBarH, area.getWidth(), kRulerH);
-    headers_->setBounds(0, kTopBarH + kRulerH, kHeaderW, area.getHeight());
+    const Frame f = frame();
+    const bool any = !tracks_.empty();
+    topBar_->setBounds(0, 0, getWidth(), kTopBarH - 10);
+    topBar_->resized();
+    inspector_->setBounds(f.panel);
+    statusBar_->setBounds(f.status);
+    ruler_->setVisible(any);
+    ruler_->setBounds(f.ruler);
+    laneHolder_.setVisible(any);
+    laneHolder_.setBounds(f.lanes);
+    headers_->setVisible(any);
+    headers_->setBounds(f.lanes.withWidth(kGutter));
     headers_->layoutRows();
     headers_->refreshState();
-    const bool pitch = mode_ == Mode::Pitch;
-    roll_->setVisible(pitch);
-    inspector_->setVisible(pitch);
-    if (pitch)
-    {
-        roll_->setBounds(area);
-        inspector_->setBounds(area.getRight(), kTopBarH, kInspectorW, getHeight() - kTopBarH);
-    }
+    roll_->setVisible(any);
+    roll_->setBounds(f.editor);
     const auto rows = rowLayout();
     for (size_t i = 0; i < lanes_.size(); ++i)
     {
-        const bool show = !pitch && i < rows.size();
+        const bool show = i < rows.size();
         lanes_[i]->setVisible(show);
         if (show)
-        {
-            const int y = area.getY() + rows[i].y - static_cast<int>(scrollY_);
-            lanes_[i]->setBounds(area.getX(), y, area.getWidth(), rows[i].h);
-        }
+            lanes_[i]->setBounds(0, rows[i].y - static_cast<int>(scrollY_), f.lanes.getWidth(), rows[i].h);
     }
     topBar_->refreshState();
     repaint();
 }
 
+// ---------------------------------------------------------------------------------------------
+// paint
+
+void Workspace::paintChrome(juce::Graphics& g)
+{
+    // The faceplate and bezel are scaled once per layout, then blitted.
+    float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+    if (static_cast<double>(getWidth()) * getHeight() * scale * scale > 12.0e6)
+        scale = 1.0f;
+    const int w = juce::roundToInt(static_cast<float>(getWidth()) * scale), h = juce::roundToInt(static_cast<float>(getHeight()) * scale);
+    if (w <= 0 || h <= 0)
+        return;
+    const auto screenArea = screenBounds();
+    if (chrome_.getWidth() != w || chrome_.getHeight() != h || chromeScreen_ != screenArea)
+    {
+        chromeScreen_ = screenArea;
+        chrome_ = juce::Image(juce::Image::ARGB, w, h, true);
+        juce::Graphics c(chrome_);
+        c.fillAll(Theme::bg);
+        c.addTransform(juce::AffineTransform::scale(scale));
+        c.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+        c.drawImage(skin_->faceplate, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
+        for (const int x : {14, getWidth() - 14})
+            for (const int y : {14, getHeight() - 14})
+                Skin::drawCentred(c, skin_->screw, {static_cast<float>(x), static_cast<float>(y)});
+        c.setColour(Theme::screen);
+        c.fillRect(screenArea);
+        skin_->drawBezel(c, screenArea);
+    }
+    g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality); // 1:1, nothing to filter
+    g.drawImageTransformed(chrome_, juce::AffineTransform::scale(1.0f / scale));
+    g.setImageResamplingQuality(juce::Graphics::mediumResamplingQuality);
+}
+
+void Workspace::paintEditorHeader(juce::Graphics& g, juce::Rectangle<int> r) const
+{
+    g.setColour(Theme::panel);
+    g.fillRect(r);
+    g.setColour(Theme::hairline);
+    g.fillRect(r.withHeight(1));
+    const TrackModel* t = find(focused_);
+    if (t == nullptr)
+        return;
+    g.setColour(Theme::text);
+    g.setFont(Theme::din(15.0f));
+    g.drawText(t->snap.name, r.getX() + 16, r.getY(), kGutter - 24, r.getHeight(), juce::Justification::centredLeft, true);
+    g.setColour(Theme::text);
+    g.setFont(Theme::din(12.0f));
+    g.drawText("PITCH", r.getX() + kGutter, r.getY(), 60, r.getHeight(), juce::Justification::centredLeft, false);
+    g.setColour(Theme::textFaint);
+    g.setFont(Theme::din(11.0f));
+    g.drawText(t->snap.noteEdits.empty() ? "drag a note to retune, double-click to reset" : "dashed line: pitch as sung",
+               r.withTrimmedLeft(kGutter + 60).withTrimmedRight(12), juce::Justification::centredRight, true);
+
+    if (timeline_.cursor >= timeline_.viewStart && timeline_.cursor <= timeline_.viewEnd)
+    {
+        g.setColour(Theme::text.withAlpha(0.85f));
+        g.fillRect(static_cast<float>(r.getX() + timeMap().sampleToX(timeline_.cursor)) - 0.7f, static_cast<float>(r.getY()), 1.4f,
+                   static_cast<float>(r.getHeight()));
+    }
+}
+
 void Workspace::paint(juce::Graphics& g)
 {
-    g.fillAll(Theme::bg);
-    g.setColour(Theme::panel);
-    g.fillRect(0, kTopBarH, kHeaderW, kRulerH);
+    paintChrome(g);
+    const Frame f = frame();
     if (tracks_.empty())
     {
+        auto a = f.screen.reduced(40);
+        auto top = a.removeFromTop(a.getHeight() / 2);
+        g.setColour(Theme::text);
+        g.setFont(Theme::display(28.0f));
+        g.drawText("WAITING FOR AUDIO", top, juce::Justification::centredBottom, false);
         g.setColour(Theme::textDim);
-        g.setFont(Theme::font(Theme::FontRole::Title));
-        const auto a = laneArea();
-        g.drawText("Waiting for audio", a.withHeight(a.getHeight() / 2).withTrimmedBottom(0), juce::Justification::centredBottom);
-        g.setFont(Theme::font(Theme::FontRole::Body));
-        g.setColour(Theme::textFaint);
-        g.drawText("Regions on this track are analysed automatically. Notes appear here as soon as they are ready.",
-                   a.withTrimmedTop(a.getHeight() / 2).withHeight(40), juce::Justification::centredTop);
+        g.setFont(Theme::din(13.0f));
+        g.drawFittedText("Regions on this track are analysed automatically. Notes appear here as soon as they are ready.",
+                         a.withTrimmedTop(10).removeFromTop(48), juce::Justification::centredTop, 2);
+        return;
     }
+    paintEditorHeader(g, f.editorHeader);
+}
+
+void Workspace::paintOverChildren(juce::Graphics& g)
+{
+    // The bezel's shadow on the glass (the frame itself is part of the cached chrome).
+    const auto r = screenBounds().toFloat();
+    const auto shade = [&](juce::Rectangle<float> strip, juce::Point<float> from, juce::Point<float> to, float alpha) {
+        if (!g.getClipBounds().toFloat().intersects(strip))
+            return;
+        g.setGradientFill(juce::ColourGradient(juce::Colours::black.withAlpha(alpha), from, juce::Colours::transparentBlack, to, false));
+        g.fillRect(strip);
+    };
+    shade(r.withHeight(8.0f), r.getTopLeft(), r.getTopLeft().translated(0.0f, 8.0f), 0.55f);
+    shade(r.withWidth(6.0f), r.getTopLeft(), r.getTopLeft().translated(6.0f, 0.0f), 0.45f);
+    shade(r.withTrimmedLeft(r.getWidth() - 4.0f), r.getTopRight(), r.getTopRight().translated(-4.0f, 0.0f), 0.3f);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -426,10 +559,11 @@ void Workspace::refresh()
 
     if (find(selected_) == nullptr)
         selected_ = tracks_.empty() ? TrackId{} : tracks_.front()->snap.id;
-    if (find(focused_) == nullptr)
+    if (focused_ != selected_) // the pitch editor always shows the selected take
     {
         focused_ = selected_;
         selectedNote_.reset();
+        roll_->refit();
     }
     if (!userSetView_ && !tracks_.empty())
     {
@@ -440,6 +574,7 @@ void Workspace::refresh()
         syncChildren();
     startDerivedJobs();
     updateStatus();
+    updateStatusBar();
     for (auto& l : lanes_)
         l->repaint();
     roll_->repaint();
@@ -456,7 +591,7 @@ void Workspace::syncChildren()
     while (lanes_.size() < tracks_.size())
     {
         lanes_.push_back(std::make_unique<LaneView>(*this, lanes_.size()));
-        addChildComponent(*lanes_.back());
+        laneHolder_.addChildComponent(*lanes_.back());
     }
     headers_->rebuild();
     layoutAll();
@@ -606,6 +741,27 @@ void Workspace::updateStatus()
             s << (s.isEmpty() ? "" : "   |   ") << extra;
     }
     status_ = s;
+}
+
+void Workspace::setPeerStatus(const juce::String& text)
+{
+    if (text == peers_)
+        return;
+    peers_ = text;
+    updateStatusBar();
+}
+
+void Workspace::updateStatusBar()
+{
+    bool failed = backend_ != nullptr && backend_->statusIsWarning(), busy = tracks_.empty();
+    for (const auto& t : tracks_)
+    {
+        failed = failed || t->snap.state == plugin::AnalysisState::Failed;
+        busy = busy || t->snap.state != plugin::AnalysisState::Ready;
+    }
+    if (statusBar_->setText(status_, peers_, failed ? Theme::warn : busy ? Theme::textDim : Theme::ok)
+        && measureStatusHeight() != statusH_)
+        layoutAll();
 }
 
 bool Workspace::setNotePitchOffset(const TrackId& id, const SampleRange& note, float cents)

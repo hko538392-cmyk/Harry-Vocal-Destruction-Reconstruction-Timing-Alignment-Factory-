@@ -7,45 +7,91 @@ namespace hvda::ui::Theme
 juce::Colour laneColour(int index)
 {
     static const juce::Colour palette[] = {
-        juce::Colour(0xff4cc9c0), // teal
-        juce::Colour(0xffff8a65), // coral
-        juce::Colour(0xfff4c95d), // saffron
-        juce::Colour(0xffa78bfa), // violet
-        juce::Colour(0xff7dd87f), // moss
-        juce::Colour(0xff5fb0ff), // sky
-        juce::Colour(0xfff178b6), // rose
-        juce::Colour(0xffc2d86a), // lime
+        juce::Colour(0xffff7a59), // coral
+        juce::Colour(0xff6fa8bf), // steel blue
+        juce::Colour(0xff9c8fd6), // violet
+        juce::Colour(0xff8cbf9b), // sage
+        juce::Colour(0xffd9b475), // sand
+        juce::Colour(0xffd68aa6), // rose
+        juce::Colour(0xff7f9fdc), // periwinkle
+        juce::Colour(0xffb4c277), // olive
     };
     const int n = static_cast<int>(sizeof(palette) / sizeof(palette[0]));
     return palette[((index % n) + n) % n];
 }
 
+namespace
+{
+juce::String firstInstalled(const juce::StringArray& wanted, const juce::String& fallback)
+{
+    static const juce::StringArray installed = juce::Font::findAllTypefaceNames();
+    for (const auto& w : wanted)
+        if (installed.contains(w))
+            return w;
+    return fallback;
+}
+
+juce::Font make(const juce::String& name, const juce::String& style, float pointHeight)
+{
+    auto o = juce::FontOptions().withName(name).withPointHeight(pointHeight);
+    if (style.isNotEmpty())
+        o = o.withStyle(style);
+    return juce::Font(o);
+}
+} // namespace
+
 const juce::String& uiTypefaceName()
 {
+    static const juce::String name = firstInstalled({"DIN Alternate", "Helvetica Neue"}, juce::Font::getDefaultSansSerifFontName());
+    return name;
+}
+
+const juce::String& displayTypefaceName()
+{
+    static const juce::String name = firstInstalled({"DIN Condensed", "Avenir Next Condensed"}, juce::Font::getDefaultSansSerifFontName());
+    return name;
+}
+
+const juce::String& monoTypefaceName()
+{
     static const juce::String name = [] {
-        const juce::StringArray wanted{"Avenir Next", "Helvetica Neue", "Inter"};
-        const auto installed = juce::Font::findAllTypefaceNames();
-        for (const auto& w : wanted)
-            if (installed.contains(w))
-                return w;
-        return juce::Font::getDefaultSansSerifFontName();
+        // SF Mono ships inside macOS under a hidden family name that the installed-font list leaves out:
+        // ask for it, and take it only if what comes back really is monospaced.
+        const juce::String system = ".SF NS Mono";
+        const juce::Font probe = make(system, "Regular", 20.0f);
+        const bool isMono = std::abs(juce::GlyphArrangement::getStringWidth(probe, "iiii")
+                                     - juce::GlyphArrangement::getStringWidth(probe, "WWWW")) < 0.5f;
+        return firstInstalled({"SF Mono"}, isMono ? system : firstInstalled({"Menlo"}, juce::Font::getDefaultMonospacedFontName()));
     }();
     return name;
 }
 
-juce::Font font(FontRole role, bool bold)
+juce::Font display(float h)
 {
-    float h = 13.0f;
+    return make(displayTypefaceName(), "Bold", h);
+}
+
+juce::Font din(float h)
+{
+    return make(uiTypefaceName(), "Bold", h);
+}
+
+juce::Font mono(float h)
+{
+    return make(monoTypefaceName(), "Regular", h);
+}
+
+juce::Font font(FontRole role)
+{
     switch (role)
     {
-    case FontRole::Body: h = 13.0f; break;
-    case FontRole::Small: h = 11.0f; break;
-    case FontRole::Label: h = 10.0f; bold = true; break;
-    case FontRole::Title: h = 16.0f; bold = true; break;
-    case FontRole::Mono:
-        return juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 11.0f, juce::Font::plain));
+    case FontRole::Small: return din(12.0f);
+    case FontRole::Label: return din(11.0f);
+    case FontRole::Title: return display(24.0f);
+    case FontRole::Mono: return mono(11.0f);
+    case FontRole::Body: break;
     }
-    return juce::Font(juce::FontOptions(uiTypefaceName(), h, bold ? juce::Font::bold : juce::Font::plain));
+    return din(13.0f);
 }
 
 namespace

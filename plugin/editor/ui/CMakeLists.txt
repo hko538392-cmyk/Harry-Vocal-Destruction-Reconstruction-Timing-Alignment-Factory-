@@ -2,8 +2,27 @@
 # EditorView feeds it through WorkspaceBackend, and tests/plugin/workspace_test.cpp drives it headless
 # with a fake backend. Built whenever JUCE is (HVDA_BUILD_PLUGIN or HVDA_BUILD_UI), so the sanitizer
 # configs exercise it too.
+# The Blender-rendered bitmaps (assets/render_assets.py), embedded in every binary that shows the UI.
+juce_add_binary_data(hvda_ui_assets
+  HEADER_NAME HvdaUiAssets.h
+  NAMESPACE HvdaUiAssets
+  SOURCES
+    assets/faceplate.jpg
+    assets/bezel.png
+    assets/button_up.png
+    assets/button_over.png
+    assets/button_down.png
+    assets/well.png
+    assets/knob.png
+    assets/led_on.png
+    assets/led_off.png
+    assets/screw.png)
+set_target_properties(hvda_ui_assets PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_library(hvda_ui STATIC
   Theme.cpp
+  Skin.cpp
+  StatusBar.cpp
   TrackModel.cpp
   NoteBlob.cpp
   Timeline.cpp
@@ -25,6 +44,7 @@ foreach(m juce_core juce_events juce_graphics juce_gui_basics)
   target_compile_definitions(hvda_ui PUBLIC "$<TARGET_PROPERTY:juce::${m},INTERFACE_COMPILE_DEFINITIONS>")
 endforeach()
 target_link_libraries(hvda_ui PUBLIC hvda_plugin_core)
+target_link_libraries(hvda_ui PRIVATE hvda_ui_assets)
 # What a consumer must link next to hvda_ui.
 add_library(hvda_ui_juce INTERFACE)
 target_link_libraries(hvda_ui_juce INTERFACE hvda_ui juce::juce_gui_basics juce::juce_graphics juce::juce_events juce::juce_core

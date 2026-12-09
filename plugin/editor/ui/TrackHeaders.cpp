@@ -4,13 +4,13 @@
 
 namespace hvda::ui
 {
-class TrackHeaders::Row : public juce::Component
+class TrackHeaders::Row : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    Row(Workspace& w, size_t index) : ws_(w), index_(index), solo_("S", Theme::accent), mute_("M", Theme::warn), expand_("Orig/Out")
+    Row(Workspace& w, size_t index)
+        : ws_(w), index_(index), solo_("S", FlatButton::Style::Chip, Theme::accent), mute_("M", FlatButton::Style::Chip, Theme::warn),
+          expand_("Orig/Out", FlatButton::Style::Split)
     {
-        solo_.setSmall(true);
-        mute_.setSmall(true);
         addAndMakeVisible(solo_);
         addAndMakeVisible(mute_);
         addAndMakeVisible(expand_);
@@ -50,22 +50,22 @@ public:
             solo_.setToggleState(t->snap.soloed, juce::dontSendNotification);
             mute_.setToggleState(t->snap.muted, juce::dontSendNotification);
             expand_.setToggleState(t->expanded, juce::dontSendNotification);
-            const bool stack = ws_.mode() == Workspace::Mode::Stack;
-            expand_.setVisible(stack);
+            expand_.setVisible(ws_.mode() == Workspace::Mode::Stack);
+            setTooltip(t->snap.name);
         }
         repaint();
     }
 
+    bool compact() const { return getHeight() < 40; }
+
     void resized() override
     {
-        auto r = getLocalBounds().reduced(8, 6);
-        auto btns = r.removeFromRight(46);
-        const int bh = std::min(22, getHeight() - 12);
-        solo_.setBounds(btns.removeFromLeft(22).withHeight(bh));
-        btns.removeFromLeft(2);
-        mute_.setBounds(btns.removeFromLeft(22).withHeight(bh));
-        expand_.setSmall(true);
-        expand_.setBounds(getWidth() - 8 - 60, getHeight() - 6 - 18, 60, 18);
+        constexpr int bw = 19, bh = 17;
+        const int right = getWidth() - 8;
+        const int y = compact() ? (getHeight() - bh) / 2 : 26;
+        solo_.setBounds(right - bw, y, bw, bh);
+        mute_.setBounds(right - 2 * bw - 2, y, bw, bh);
+        expand_.setBounds(right - bw, 6, bw, bh);
     }
 
     void paint(juce::Graphics& g) override
@@ -74,55 +74,52 @@ public:
         if (t == nullptr)
             return;
         const bool sel = ws_.selectedTrack() == t->snap.id;
-        g.fillAll(sel ? Theme::panelRaised : Theme::panel);
+        g.fillAll(sel ? Theme::laneSelected : index_ % 2 == 0 ? Theme::lane : Theme::laneAlt);
         g.setColour(Theme::hairline);
-        g.drawHorizontalLine(getHeight() - 1, 0.0f, static_cast<float>(getWidth()));
+        g.fillRect(0, getHeight() - 1, getWidth(), 1);
         g.setColour(t->colour);
-        g.fillRect(0, 0, 5, getHeight() - 1);
-        if (sel)
-        {
-            g.setColour(Theme::accent);
-            g.fillRect(5, 0, 2, getHeight() - 1);
-        }
+        g.fillRect(3, 5, 4, getHeight() - 11);
 
-        auto r = getLocalBounds().reduced(14, 6);
-        r.removeFromRight(56);
+        const int nameW = getWidth() - 16 - (compact() ? 52 : 30);
         g.setColour(Theme::text);
-        g.setFont(Theme::font(Theme::FontRole::Body, true));
-        g.drawText(t->snap.name, r.removeFromTop(18), juce::Justification::centredLeft, true);
+        g.setFont(Theme::din(compact() ? 13.0f : 15.0f));
+        g.drawText(t->snap.name, 16, compact() ? 0 : 5, nameW, compact() ? getHeight() - 1 : 20, juce::Justification::centredLeft, true);
 
         using S = plugin::AnalysisState;
         juce::String line;
         float progress = -1.0f;
         switch (t->snap.state)
         {
-        case S::WaitingForAccess: line = "Waiting for audio"; break;
-        case S::Queued: line = "Queued"; break;
+        case S::WaitingForAccess: line = "waiting for audio"; break;
+        case S::Queued: line = "queued"; break;
         case S::Reading:
-            line = "Reading";
+            line = "reading";
             progress = t->snap.progress;
             break;
         case S::Analysing:
-            line = "Analysing";
+            line = "analysing";
             progress = t->snap.progress;
             break;
         case S::Ready:
             line = (t->snap.analysis ? juce::String(static_cast<int>(t->snap.analysis->notes.size())) : juce::String("0")) + " notes";
             break;
-        case S::Failed: line = "Analysis failed"; break;
+        case S::Failed: line = "analysis failed"; break;
         }
         if (t->snap.hashMismatch)
             line << " (source changed)";
-        g.setColour(t->snap.state == S::Failed ? Theme::warn : Theme::textDim);
-        g.setFont(Theme::font(Theme::FontRole::Small));
-        g.drawText(line, r.removeFromTop(15), juce::Justification::centredLeft, true);
+        if (!compact())
+        {
+            g.setColour(t->snap.state == S::Failed ? Theme::warn : Theme::textDim);
+            g.setFont(Theme::din(11.0f));
+            g.drawText(line, 16, 26, getWidth() - 16 - 52, 17, juce::Justification::centredLeft, true);
+        }
         if (progress >= 0.0f)
         {
-            auto bar = juce::Rectangle<float>(static_cast<float>(r.getX()), static_cast<float>(r.getY() + 3), static_cast<float>(r.getWidth()), 4.0f);
+            auto bar = juce::Rectangle<float>(16.0f, static_cast<float>(getHeight() - 6), static_cast<float>(getWidth() - 24), 2.5f);
             g.setColour(Theme::hairline);
-            g.fillRoundedRectangle(bar, 2.0f);
+            g.fillRoundedRectangle(bar, 1.25f);
             g.setColour(t->colour);
-            g.fillRoundedRectangle(bar.withWidth(bar.getWidth() * std::clamp(progress, 0.0f, 1.0f)), 2.0f);
+            g.fillRoundedRectangle(bar.withWidth(bar.getWidth() * std::clamp(progress, 0.0f, 1.0f)), 1.25f);
         }
     }
 
@@ -179,6 +176,6 @@ void TrackHeaders::refreshState()
 
 void TrackHeaders::paint(juce::Graphics& g)
 {
-    g.fillAll(Theme::panel);
+    g.fillAll(Theme::screen);
 }
 } // namespace hvda::ui

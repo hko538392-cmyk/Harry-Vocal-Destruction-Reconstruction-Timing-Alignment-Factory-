@@ -66,5 +66,7 @@ public:
 
     /// A short line for the status area ("Analysing Vox 1: 43%", recovery notices ...). Empty is fine.
     virtual juce::String statusLine() { return {}; }
+    /// True while that line reports something that went wrong (the status lamp turns amber).
+    virtual bool statusIsWarning() { return false; }
 };
 } // namespace hvda::ui
