@@ -24,6 +24,6 @@ public:
 private:
     void placeCursor(const juce::MouseEvent& e);
     Workspace& ws_;
-    FlatButton zoomOut_{"-"}, zoomIn_{"+"};
+    FlatButton zoomOut_{"-", FlatButton::Style::Chip}, zoomIn_{"+", FlatButton::Style::Chip};
 };
 } // namespace hvda::ui

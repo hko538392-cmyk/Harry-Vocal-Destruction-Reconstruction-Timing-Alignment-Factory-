@@ -34,7 +34,15 @@ struct BlobGeometry
 BlobGeometry blobGeometry(const NoteView& note, float editCents, const TimeAxis& time, int64_t timelineOffset, const PitchAxis& axis,
                           float refRms);
 
-/// Draws one blob (rounded body, level-proportional thickness) in `colour`. `ghost`: a sibling track's
-/// note, dim and unfilled-looking; `selected`: outlined in the accent.
-void paintBlob(juce::Graphics& g, const BlobGeometry& blob, juce::Colour colour, bool ghost, bool selected, bool edited);
+/// The drawn body is this much taller than the level geometry, so notes read as shapes, not bars.
+constexpr float kBlobBodyScale = 1.7f;
+
+/// The rectangle the drawn (and clickable) body of a blob fills.
+juce::Rectangle<float> blobBodyBounds(const BlobGeometry& blob);
+
+/// Draws one note as a smooth-edged body that follows the take's envelope across `range` (a plain
+/// rounded shape when `envelope` is null). `ghost`: a sibling track's note, faint, in `colour`;
+/// `selected`: ringed in ivory; `edited`: its top edge in cyan.
+void paintBlob(juce::Graphics& g, const BlobGeometry& blob, const PeakPyramid* envelope, const SampleRange& range, juce::Colour colour,
+               bool ghost, bool selected, bool edited);
 } // namespace hvda::ui

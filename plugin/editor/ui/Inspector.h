@@ -6,8 +6,8 @@ namespace hvda::ui
 {
 class Workspace;
 
-/// Pitch-mode side panel: the selected note's pitch, timing and level, and its pitch offset (a slider in
-/// cents, one undo step per change, with Reset).
+/// The right-hand control panel: the selected note's pitch offset (a knob in cents with a value window,
+/// one undo step per change, with Reset) and what the analysis knows about the note.
 class Inspector : public juce::Component
 {
 public:
@@ -18,8 +18,10 @@ public:
 
 private:
     Workspace& ws_;
-    juce::Slider offset_{juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight};
+    juce::Slider offset_{juce::Slider::RotaryVerticalDrag, juce::Slider::TextBoxBelow};
     FlatButton reset_{"Reset pitch"};
+    juce::SharedResourcePointer<Skin> skin_;
+    juce::Rectangle<int> header_, knobLabels_, valueWindow_, details_;
     bool updating_ = false;
     bool haveNote_ = false;
 };

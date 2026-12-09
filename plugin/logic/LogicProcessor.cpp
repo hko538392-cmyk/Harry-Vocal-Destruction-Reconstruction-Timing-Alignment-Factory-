@@ -108,8 +108,18 @@ void HvdaLogicProcessor::timerCallback()
 
 void HvdaLogicProcessor::updateTrackProperties(const TrackProperties& properties)
 {
+    {
+        const juce::ScopedLock lock(trackNameLock_);
+        trackName_ = properties.name.value_or(juce::String());
+    }
     if (peers_ != nullptr)
         peers_->setIdentity(properties.name ? properties.name->toStdString() : std::string(), properties.colourARGB.value_or(0));
+}
+
+juce::String HvdaLogicProcessor::trackName() const
+{
+    const juce::ScopedLock lock(trackNameLock_);
+    return trackName_;
 }
 
 juce::String HvdaLogicProcessor::peerSummary() const

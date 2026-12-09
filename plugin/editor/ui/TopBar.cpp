@@ -25,7 +25,10 @@ TopBar::TopBar(Workspace& w) : ws_(w)
     settings_.onClick = [this] { showSettings(); };
     abA_.setTooltip("Play the unprocessed source");
     abB_.setTooltip("Play the edited result");
-    setOpaque(true);
+    stack_.setTooltip("All takes, with the selected one in the pitch editor");
+    pitch_.setTooltip("A large pitch editor");
+    undo_.setTooltip("Undo on the selected take");
+    redo_.setTooltip("Redo on the selected take");
 }
 
 void TopBar::refreshState()
@@ -48,53 +51,50 @@ void TopBar::refreshState()
         abA_.setToggleState(orig, juce::dontSendNotification);
         abB_.setToggleState(!orig, juce::dontSendNotification);
     }
-    if (status_ != ws_.statusText())
-    {
-        status_ = ws_.statusText();
-        repaint();
-    }
 }
 
 void TopBar::resized()
 {
-    auto r = getLocalBounds().reduced(10, 8);
-    r.removeFromLeft(74); // wordmark
-    stack_.setBounds(r.removeFromLeft(70));
-    r.removeFromLeft(4);
-    pitch_.setBounds(r.removeFromLeft(70));
-    r.removeFromLeft(18);
-    undo_.setBounds(r.removeFromLeft(60));
-    r.removeFromLeft(4);
-    redo_.setBounds(r.removeFromLeft(60));
-    r.removeFromLeft(18);
+    const auto f = ws_.frame();
+    constexpr int y = 17, h = 28 + 2 * FlatButton::kInset, in = FlatButton::kInset;
+    const int tabs = f.margin >= 24 && getWidth() >= 1040 ? 250 : f.margin + 88;
+    stack_.setBounds(tabs, 20, 62, 32);
+    pitch_.setBounds(tabs + 70, 20, 52, 32);
+
+    // the keys end flush with the screen's right edge
+    int x = f.screen.getRight() + in;
+    const auto place = [&](FlatButton& b, int faceW, int gapBefore) {
+        x -= faceW + 2 * in;
+        b.setBounds(x, y, faceW + 2 * in, h);
+        x -= gapBefore - 2 * in;
+    };
     abA_.setVisible(showAB_);
     abB_.setVisible(showAB_);
     if (showAB_)
     {
-        abA_.setBounds(r.removeFromLeft(104));
-        r.removeFromLeft(4);
-        abB_.setBounds(r.removeFromLeft(110));
+        place(abB_, 98, 4);
+        place(abA_, 90, 20);
     }
-    settings_.setBounds(r.removeFromRight(76));
+    place(redo_, 54, 6);
+    place(undo_, 54, 6);
+    settings_.setBounds(getWidth() - f.margin - 80 + in, y, 80, h);
 }
 
 void TopBar::paint(juce::Graphics& g)
 {
-    g.fillAll(Theme::panel);
-    g.setColour(Theme::hairline);
-    g.drawHorizontalLine(getHeight() - 1, 0.0f, static_cast<float>(getWidth()));
-    g.setColour(Theme::accent);
-    g.setFont(Theme::font(Theme::FontRole::Title));
-    g.drawText("HVDA", 12, 0, 66, getHeight(), juce::Justification::centredLeft, false);
-
-    // status: between the last control and Settings
-    const int left = (showAB_ ? abB_.getRight() : redo_.getRight()) + 16;
-    const int right = settings_.getX() - 12;
-    if (right > left)
+    const auto f = ws_.frame();
+    const int x = f.margin + 4;
+    // engraved: a dark copy one pixel below the ivory
+    g.setFont(Theme::display(31.0f));
+    g.setColour(juce::Colours::black.withAlpha(0.55f));
+    g.drawText("HVDA", x, 21, 90, 34, juce::Justification::centredLeft, false);
+    g.setColour(Theme::text);
+    g.drawText("HVDA", x, 20, 90, 34, juce::Justification::centredLeft, false);
+    if (stack_.getX() >= 240)
     {
         g.setColour(Theme::textDim);
-        g.setFont(Theme::font(Theme::FontRole::Small));
-        g.drawText(status_, left, 0, right - left, getHeight(), juce::Justification::centredRight, true);
+        g.setFont(Theme::din(12.0f));
+        g.drawText("VOCAL EDITOR", x + 76, 20, 110, 30, juce::Justification::centredLeft, false);
     }
 }
 

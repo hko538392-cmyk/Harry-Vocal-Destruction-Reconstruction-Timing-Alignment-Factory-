@@ -4,32 +4,38 @@
 
 namespace hvda::ui
 {
-/// HVDA's visual identity: a dark studio palette (ink-blue graphite surfaces, warm signal accents) and
-/// one place for typography. Everything the UI paints with comes from here.
+/// HVDA's visual identity: a blue-black machined faceplate around a recessed screen, ivory lettering,
+/// coral for the singer and cyan for pitch. Everything the UI paints with comes from here (the rendered
+/// bitmaps are in Skin).
 ///
-/// Typeface: no OFL font ships in the repository (nothing is downloaded), so the face is a system font
-/// chosen behind Theme::font(); bundling a font later means changing uiTypefaceName() only.
+/// Typefaces are macOS system fonts asked for by name (DIN Condensed, DIN Alternate, SF Mono), each with
+/// a fallback; no font file ships with the plug-in.
 namespace Theme
 {
-// surfaces, darkest to lightest
-inline const juce::Colour bg{0xff0d0f13};
-inline const juce::Colour panel{0xff14171d};
-inline const juce::Colour panelRaised{0xff1b1f27};
-inline const juce::Colour lane{0xff10131a};
-inline const juce::Colour laneAlt{0xff12161e};
-inline const juce::Colour hairline{0xff252a35};
-inline const juce::Colour gridMajor{0xff2c3240};
-inline const juce::Colour gridMinor{0xff1b2029};
+// surfaces
+inline const juce::Colour bg{0xff171e29};          ///< faceplate, where the bitmap does not reach
+inline const juce::Colour screen{0xff0a1016};      ///< the glass inside the bezel
+inline const juce::Colour panel{0xff111c27};       ///< editor header and ruler strips
+inline const juce::Colour panelRaised{0xff1e2733};
+inline const juce::Colour lane{0xff222428};
+inline const juce::Colour laneAlt{0xff1e2024};
+inline const juce::Colour laneSelected{0xff13212f};
+inline const juce::Colour rowLight{0xff1c1e21};    ///< natural-note rows of the pitch editor
+inline const juce::Colour rowDark{0xff0e161f};     ///< sharp-note rows
+inline const juce::Colour hairline{0xff1c2a38};
+inline const juce::Colour gridMajor{0xff2c3d4e};
 // text
-inline const juce::Colour text{0xffe6e9ef};
-inline const juce::Colour textDim{0xff8f97a8};
-inline const juce::Colour textFaint{0xff5d6577};
+inline const juce::Colour text{0xfff3e6df};        ///< ivory
+inline const juce::Colour textDim{0xff93a3b1};     ///< muted
+inline const juce::Colour textFaint{0xff5a6b7a};
+inline const juce::Colour readout{0xffffd9cc};     ///< numbers in recessed windows
 // accents
-inline const juce::Colour accent{0xffffb547}; ///< amber: selection, cursor, active mode
-inline const juce::Colour accentSoft{0x33ffb547};
-inline const juce::Colour ok{0xff5ad1a5};
-inline const juce::Colour warn{0xffff7a59};
-inline const juce::Colour edited{0xffff5c8a}; ///< edited material (output overlay, moved blobs)
+inline const juce::Colour accent{0xffff7a59};      ///< coral: active mode, lit LEDs, selection
+inline const juce::Colour ok{0xff5ce1e6};          ///< cyan: pitch line, ready
+inline const juce::Colour warn{0xffffb347};        ///< amber: failures, mute
+inline const juce::Colour edited{0xff5ce1e6};      ///< edited material (processed overlay)
+inline const juce::Colour noteBody{0xffc4573f};
+inline const juce::Colour noteEdge{0xffff9a7e};
 
 /// One colour per track, cycling.
 juce::Colour laneColour(int index);
@@ -42,8 +48,16 @@ enum class FontRole
     Title,
     Mono ///< numeric readouts
 };
-juce::Font font(FontRole role = FontRole::Body, bool bold = false);
+juce::Font font(FontRole role = FontRole::Body);
+/// DIN Condensed: the wordmark and section titles.
+juce::Font display(float pointHeight);
+/// DIN Alternate: every other label.
+juce::Font din(float pointHeight);
+/// SF Mono: numbers.
+juce::Font mono(float pointHeight);
 const juce::String& uiTypefaceName();
+const juce::String& displayTypefaceName();
+const juce::String& monoTypefaceName();
 
 /// Pitch helpers shared by the piano roll and the inspector (cents relative to A4 = 440 Hz).
 juce::String noteName(float cents);
