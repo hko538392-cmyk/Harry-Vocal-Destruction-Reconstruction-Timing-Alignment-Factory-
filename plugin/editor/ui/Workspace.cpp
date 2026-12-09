@@ -790,6 +790,31 @@ bool Workspace::undoSelected()
     return ok;
 }
 
+juce::PopupMenu Workspace::recoveryMenu() const
+{
+    juce::PopupMenu m;
+    m.addItem(1, "Restore the recovery copy", backend_ != nullptr && backend_->recoveryHasCopy());
+    m.addItem(2, "Keep the current session");
+    return m;
+}
+
+bool Workspace::acceptRecovery()
+{
+    if (backend_ == nullptr || !backend_->recoveryAvailable())
+        return false;
+    const bool ok = backend_->acceptRecovery();
+    refresh();
+    return ok;
+}
+
+void Workspace::dismissRecovery()
+{
+    if (backend_ == nullptr)
+        return;
+    backend_->dismissRecovery();
+    refresh();
+}
+
 bool Workspace::redoSelected()
 {
     if (backend_ == nullptr || selected_.empty())

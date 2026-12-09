@@ -112,6 +112,12 @@ public:
     bool setNotePitchOffset(const TrackId& id, const SampleRange& note, float cents);
     bool undoSelected();
     bool redoSelected();
+    /// Answers the backend's crash-recovery offer (see WorkspaceBackend).
+    bool acceptRecovery();
+    /// The recovery button's menu: item 1 restores the copy (disabled when there is none), item 2 keeps the
+    /// current session.
+    juce::PopupMenu recoveryMenu() const;
+    void dismissRecovery();
     void wheel(const juce::MouseEvent& e, const juce::MouseWheelDetails& w, bool pitchView);
     const Prefs& prefs() const noexcept { return prefs_; }
     void setPrefs(const Prefs& p);

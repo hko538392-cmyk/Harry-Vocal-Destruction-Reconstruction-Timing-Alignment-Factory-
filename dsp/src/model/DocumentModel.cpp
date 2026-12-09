@@ -173,9 +173,9 @@ void DocumentModel::restore(const SessionState& state, const IdRemaps& remaps, c
                 group = freshGroupId(id);
                 groups_[group] = ms.edits;
             }
-            else if (live->second.revision() == 0)
+            else if (live->second.revision() == 0 || remaps.replaceLiveEdits)
                 // Never edited: the empty group a member got when the host created it for this load, so
-                // there are no live edits to keep. It takes the state's.
+                // there are no live edits to keep. It takes the state's (as it does when told to replace).
                 live->second = ms.edits;
         }
         else

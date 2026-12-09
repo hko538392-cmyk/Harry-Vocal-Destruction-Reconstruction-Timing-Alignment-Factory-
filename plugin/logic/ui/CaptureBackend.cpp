@@ -15,7 +15,7 @@ juce::String formatTimelinePosition(int64_t samples, double sampleRate)
     return juce::String(whole / 60) + ":" + juce::String(whole % 60).paddedLeft('0', 2) + "." + juce::String(tenths);
 }
 
-juce::String captureStatusLine(const plugin::CaptureStatus& st, bool recoveryAvailable, uint64_t offlineFailures)
+juce::String captureStatusLine(const plugin::CaptureStatus& st, const juce::String& recoveryNotice, uint64_t offlineFailures)
 {
     juce::StringArray parts;
     if (st.rateMismatch)
@@ -82,8 +82,8 @@ juce::String captureStatusLine(const plugin::CaptureStatus& st, bool recoveryAva
     }
     if (st.droppedBlocks > 0)
         parts.add("Some audio was missed while the system was busy; it is captured on the next pass");
-    if (recoveryAvailable)
-        parts.add("A newer crash-recovery copy of this session is available");
+    if (recoveryNotice.isNotEmpty())
+        parts.add(recoveryNotice);
     if (offlineFailures != 0)
         parts.add("Offline bounce: " + juce::String(static_cast<juce::int64>(offlineFailures)) + " block(s) rendered before processing finished");
     return parts.joinIntoString("  |  ");
@@ -163,6 +163,7 @@ bool CaptureBackend::statusIsWarning()
 juce::String CaptureBackend::statusLine()
 {
     auto& core = engine_.core();
-    return captureStatusLine(engine_.status(), core.recoveryAvailable(), core.offlineRenderFailures());
+    const juce::String notice = core.recoveryAvailable() ? recoveryNotice(core.recoveryReasons(), core.hasRecoveryCandidate()) : juce::String();
+    return captureStatusLine(engine_.status(), notice, core.offlineRenderFailures());
 }
 } // namespace hvda::ui

@@ -6,7 +6,7 @@ namespace hvda::ui
 {
 TopBar::TopBar(Workspace& w) : ws_(w)
 {
-    for (auto* b : {&stack_, &pitch_, &undo_, &redo_, &abA_, &abB_, &settings_})
+    for (auto* b : {&stack_, &pitch_, &undo_, &redo_, &abA_, &abB_, &recovery_, &settings_})
         addAndMakeVisible(*b);
     stack_.onClick = [this] { ws_.setMode(Workspace::Mode::Stack); };
     pitch_.onClick = [this] { ws_.setMode(Workspace::Mode::Pitch); };
@@ -23,6 +23,8 @@ TopBar::TopBar(Workspace& w) : ws_(w)
         refreshState();
     };
     settings_.onClick = [this] { showSettings(); };
+    recovery_.onClick = [this] { showRecovery(); };
+    recovery_.setTooltip("Restore the crash-recovery copy, or keep the current session");
     abA_.setTooltip("Play the unprocessed source");
     abB_.setTooltip("Play the edited result");
     stack_.setTooltip("All takes, with the selected one in the pitch editor");
@@ -40,9 +42,11 @@ void TopBar::refreshState()
     redo_.setEnabled(sel != nullptr && sel->snap.canRedo);
     const auto* be = ws_.backend();
     const bool ab = be != nullptr && be->canAudition();
-    if (ab != showAB_)
+    const bool rec = be != nullptr && be->recoveryAvailable();
+    if (ab != showAB_ || rec != showRecovery_)
     {
         showAB_ = ab;
+        showRecovery_ = rec;
         resized();
     }
     if (ab)
@@ -75,6 +79,9 @@ void TopBar::resized()
         place(abB_, 98, 4);
         place(abA_, 90, 20);
     }
+    recovery_.setVisible(showRecovery_);
+    if (showRecovery_)
+        place(recovery_, 72, showAB_ ? 20 : 12);
     place(redo_, 54, 6);
     place(undo_, 54, 6);
     settings_.setBounds(getWidth() - f.margin - 80 + in, y, 80, h);
@@ -96,6 +103,16 @@ void TopBar::paint(juce::Graphics& g)
         g.setFont(Theme::din(12.0f));
         g.drawText("VOCAL EDITOR", x + 76, 20, 110, 30, juce::Justification::centredLeft, false);
     }
+}
+
+void TopBar::showRecovery()
+{
+    ws_.recoveryMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&recovery_), [this](int r) {
+        if (r == 1)
+            ws_.acceptRecovery();
+        else if (r == 2)
+            ws_.dismissRecovery();
+    });
 }
 
 void TopBar::showSettings()
