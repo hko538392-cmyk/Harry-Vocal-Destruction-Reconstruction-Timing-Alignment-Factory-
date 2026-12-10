@@ -7,7 +7,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Nothing has been
 
 ### Added
 
-- **Licence:** HVDA is now AGPL-3.0-or-later (see `LICENSE`), matching JUCE's open-source terms.
+- **Licence:** HVDA is source-available under the PolyForm Noncommercial License 1.0.0 (see `LICENSE`): free for
+  noncommercial use; commercial use needs the author's permission. Third-party licences are listed in `NOTICE`.
+- `HVDA_BUILD_LIVE` CMake option (default OFF). The HVDA Live placeholder is no longer built, validated or
+  installed unless it is on.
 - **Auto-lead and alignment** in HVDA Editor for Logic. Instances on different vocal tracks find each other, pick
   the lead vocal automatically and line the other vocals up to it (timing only).
   - Lead tab in the inspector: lead, Align to lead, Tightness, Feel, Make lead / Use auto lead, and a status
@@ -38,5 +41,5 @@ and versions follow [Semantic Versioning](https://semver.org/). Nothing has been
 
 - Not yet tested in a real Logic Pro session.
 - Alignment moves timing only; pitch alignment to the lead is not built.
-- HVDA Live is a placeholder that passes audio through.
+- HVDA Live is a placeholder that passes audio through; it is not built by default.
 - Builds are not signed or notarised for distribution.

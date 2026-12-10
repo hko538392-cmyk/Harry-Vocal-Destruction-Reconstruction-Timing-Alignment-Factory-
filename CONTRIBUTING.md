@@ -23,7 +23,7 @@ with `scripts/build.sh`.
    with `=== all CI configs passed ===`.
 5. **Check it in a real host.** Passing unit tests is not the same as working in Logic. Say in your pull request
    what you tried in a host and what you could not.
-6. **No GPL code.** HVDA is AGPL-3.0-or-later. Do not add code under GPL or other copyleft or proprietary terms, or code of unclear origin. Permissive code (MIT, BSD, Apache 2.0) is fine if its licence file travels with it.
+6. **No GPL code.** HVDA is under the PolyForm Noncommercial License 1.0.0. Do not add code under GPL or other copyleft or proprietary terms, or code of unclear origin. Permissive code (MIT, BSD, Apache 2.0) is fine if its licence file travels with it.
 7. **Say what is not verified.** An honest "not tested in X" is welcome. A claim without a check is not.
 
 ## Pull requests
@@ -39,4 +39,5 @@ Be kind and be specific. Critique the work, not the person.
 
 ## Licence of contributions
 
-By opening a pull request you agree that your contribution is licensed under the same terms as the project, AGPL-3.0-or-later.
+By opening a pull request you agree that your contribution is licensed under the same terms as the project, the
+[PolyForm Noncommercial License 1.0.0](LICENSE). Harry is the sole author so far.
