@@ -4,6 +4,30 @@
 
 namespace hvda::ui
 {
+namespace
+{
+struct BadgeLook
+{
+    const char* text;
+    const char* tip;
+    juce::Colour colour;
+};
+
+BadgeLook badgeLook(SyncBadge b)
+{
+    switch (b)
+    {
+    case SyncBadge::Lead: return {"LEAD", "This track is the lead vocal: the others line up to it", Theme::accent};
+    case SyncBadge::Aligning: return {"ALIGNING", "Lining this vocal up with the lead", Theme::textDim};
+    case SyncBadge::Aligned: return {"ALIGNED", "This vocal is lined up with the lead", Theme::ok};
+    case SyncBadge::InTime: return {"IN TIME", "Already in time with the lead: left as recorded", Theme::ok};
+    case SyncBadge::Failed: return {"NOT ALIGNED", "Could not line this vocal up: see the Lead page", Theme::warn};
+    case SyncBadge::None: break;
+    }
+    return {"", "", Theme::textDim};
+}
+} // namespace
+
 class TrackHeaders::Row : public juce::Component, public juce::SettableTooltipClient
 {
 public:
@@ -51,7 +75,8 @@ public:
             mute_.setToggleState(t->snap.muted, juce::dontSendNotification);
             expand_.setToggleState(t->expanded, juce::dontSendNotification);
             expand_.setVisible(ws_.mode() == Workspace::Mode::Stack);
-            setTooltip(t->snap.name);
+            const auto look = badgeLook(t->snap.syncBadge);
+            setTooltip(t->snap.syncBadge == SyncBadge::None ? t->snap.name : t->snap.name + "\n" + look.tip);
         }
         repaint();
     }
@@ -107,11 +132,33 @@ public:
         }
         if (t->snap.hashMismatch)
             line << " (source changed)";
+        const auto badge = badgeLook(t->snap.syncBadge);
+        const bool hasBadge = t->snap.syncBadge != SyncBadge::None;
         if (!compact())
         {
-            g.setColour(t->snap.state == S::Failed ? Theme::warn : Theme::textDim);
-            g.setFont(Theme::din(11.0f));
-            g.drawText(line, 16, 26, getWidth() - 16 - 52, 17, juce::Justification::centredLeft, true);
+            if (hasBadge && t->snap.state == S::Ready)
+            {
+                // the sync state replaces the note count: a small pill in the state's colour
+                g.setFont(Theme::din(10.0f));
+                const int w = std::min(getWidth() - 16 - 52, juce::roundToInt(juce::GlyphArrangement::getStringWidth(g.getCurrentFont(), badge.text)) + 14);
+                const auto pill = juce::Rectangle<float>(16.0f, 28.0f, static_cast<float>(w), 14.0f);
+                g.setColour(badge.colour.withAlpha(t->snap.syncBadge == SyncBadge::Aligning ? 0.18f : 0.9f));
+                g.fillRoundedRectangle(pill, 7.0f);
+                g.setColour(t->snap.syncBadge == SyncBadge::Aligning ? Theme::text : Theme::screen);
+                g.drawText(badge.text, pill.toNearestInt(), juce::Justification::centred, false);
+            }
+            else
+            {
+                g.setColour(t->snap.state == S::Failed ? Theme::warn : Theme::textDim);
+                g.setFont(Theme::din(11.0f));
+                g.drawText(line, 16, 26, getWidth() - 16 - 52, 17, juce::Justification::centredLeft, true);
+            }
+        }
+        else if (hasBadge)
+        {
+            // a short row has no room for the word: a dot in the state's colour (the tooltip says which)
+            g.setColour(badge.colour);
+            g.fillEllipse(static_cast<float>(getWidth() - 16 - 52 + 8), static_cast<float>(getHeight()) * 0.5f - 3.5f, 7.0f, 7.0f);
         }
         if (progress >= 0.0f)
         {

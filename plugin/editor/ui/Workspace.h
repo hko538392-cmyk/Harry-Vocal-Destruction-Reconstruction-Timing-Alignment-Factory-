@@ -97,6 +97,7 @@ public:
     const std::vector<std::shared_ptr<TrackModel>>& tracks() const noexcept { return tracks_; }
     TrackModel* find(const TrackId& id) const;
     WorkspaceBackend* backend() const noexcept { return backend_; }
+    Inspector& inspector() const noexcept { return *inspector_; }
     const juce::String& statusText() const noexcept { return status_; }
     /// A second report shown on the right of the status bar (the Logic plug-in's peer probe).
     void setPeerStatus(const juce::String& text);

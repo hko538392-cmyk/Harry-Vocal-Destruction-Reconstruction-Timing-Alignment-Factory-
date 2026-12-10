@@ -4,6 +4,8 @@
 
 #include <hvda/persist/SessionMirror.h>
 
+#include <cmath>
+
 namespace hvda::plugin
 {
 HvdaLogicProcessor::HvdaLogicProcessor()
@@ -22,6 +24,15 @@ HvdaLogicProcessor::HvdaLogicProcessor()
     pc.peersDir = PeerRegistry::defaultPeersDir();
     pc.logFile = PeerRegistry::defaultLogFile();
     peers_ = std::make_unique<PeerRegistry>(std::move(pc));
+    sync_ = std::make_unique<VocalSync>(*engine_, *peers_);
+    const SyncSettings defaults;
+    addParameter(align_ = new juce::AudioParameterBool(juce::ParameterID{"align", 1}, "Align to lead", defaults.enabled));
+    addParameter(tightness_ = new juce::AudioParameterFloat(juce::ParameterID{"tightness", 1}, "Tightness",
+                                                             juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f),
+                                                             static_cast<float>(defaults.tightness)));
+    addParameter(feel_ = new juce::AudioParameterFloat(juce::ParameterID{"feel", 1}, "Feel",
+                                                        juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f),
+                                                        static_cast<float>(defaults.feel)));
     setLatencySamples(0);
     startTimerHz(20);
 }
@@ -29,6 +40,7 @@ HvdaLogicProcessor::HvdaLogicProcessor()
 HvdaLogicProcessor::~HvdaLogicProcessor()
 {
     stopTimer();
+    sync_.reset(); // joins its worker (it reads the engine and the registry)
     peers_.reset(); // leaves the peer list and deletes the heartbeat file
     engine_.reset(); // joins the capture / analysis / render workers, flushes the crash mirror
 }
@@ -78,7 +90,7 @@ void HvdaLogicProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
 
 void HvdaLogicProcessor::getStateInformation(juce::MemoryBlock& dest)
 {
-    const std::vector<uint8_t> bytes = engine_->getState();
+    const std::vector<uint8_t> bytes = wrapPluginState(engine_->getState(), sync_->encodeSettings());
     dest.replaceAll(bytes.data(), bytes.size());
 }
 
@@ -86,7 +98,60 @@ void HvdaLogicProcessor::setStateInformation(const void* data, int size)
 {
     if (data == nullptr || size <= 0)
         return;
-    engine_->setState(static_cast<const uint8_t*>(data), static_cast<size_t>(size));
+    const UnwrappedState u = unwrapPluginState(static_cast<const uint8_t*>(data), static_cast<size_t>(size));
+    if (!u.ok)
+        return; // a wrapper that does not parse: keep what is live
+    if (u.engineSize > 0)
+        engine_->setState(u.engine, u.engineSize);
+    if (u.syncSize > 0 && sync_->restoreSettings(u.sync, u.syncSize))
+        publishSettingsToParameters(sync_->settings());
+}
+
+void HvdaLogicProcessor::publishSettingsToParameters(const SyncSettings& s)
+{
+    // The parameters are the host-visible copy: bring them to the restored values so the timer sees no change.
+    align_->setValueNotifyingHost(s.enabled ? 1.0f : 0.0f);
+    tightness_->setValueNotifyingHost(tightness_->convertTo0to1(static_cast<float>(s.tightness)));
+    feel_->setValueNotifyingHost(feel_->convertTo0to1(static_cast<float>(s.feel)));
+}
+
+void HvdaLogicProcessor::applyParameters()
+{
+    SyncSettings s = sync_->settings();
+    const bool on = align_->get() >= 0.5f;
+    const double t = static_cast<double>(tightness_->get()), f = static_cast<double>(feel_->get());
+    if (on == s.enabled && std::abs(t - s.tightness) < 1e-4 && std::abs(f - s.feel) < 1e-4)
+        return;
+    s.enabled = on;
+    s.tightness = t;
+    s.feel = f;
+    sync_->setSettings(s);
+}
+
+void HvdaLogicProcessor::setTightness(double v)
+{
+    tightness_->setValueNotifyingHost(tightness_->convertTo0to1(static_cast<float>(juce::jlimit(0.0, 1.0, v))));
+}
+
+void HvdaLogicProcessor::setFeel(double v)
+{
+    feel_->setValueNotifyingHost(feel_->convertTo0to1(static_cast<float>(juce::jlimit(0.0, 1.0, v))));
+}
+
+void HvdaLogicProcessor::syncGesture(int which, bool begin)
+{
+    juce::AudioProcessorParameter* p = which == 0 ? static_cast<juce::AudioProcessorParameter*>(align_)
+                                       : which == 1 ? static_cast<juce::AudioProcessorParameter*>(tightness_)
+                                                    : static_cast<juce::AudioProcessorParameter*>(feel_);
+    if (begin)
+        p->beginChangeGesture();
+    else
+        p->endChangeGesture();
+}
+
+void HvdaLogicProcessor::setAlignEnabled(bool on)
+{
+    align_->setValueNotifyingHost(on ? 1.0f : 0.0f);
 }
 
 void HvdaLogicProcessor::timerCallback()
@@ -104,6 +169,8 @@ void HvdaLogicProcessor::timerCallback()
         peers_->setCapture(st.sampleRate, std::move(ranges), path);
         peers_->tick();
     }
+    applyParameters();
+    sync_->tick();
 }
 
 void HvdaLogicProcessor::updateTrackProperties(const TrackProperties& properties)
@@ -114,6 +181,8 @@ void HvdaLogicProcessor::updateTrackProperties(const TrackProperties& properties
     }
     if (peers_ != nullptr)
         peers_->setIdentity(properties.name ? properties.name->toStdString() : std::string(), properties.colourARGB.value_or(0));
+    if (sync_ != nullptr)
+        sync_->setTrackName(properties.name ? properties.name->toStdString() : std::string());
 }
 
 juce::String HvdaLogicProcessor::trackName() const

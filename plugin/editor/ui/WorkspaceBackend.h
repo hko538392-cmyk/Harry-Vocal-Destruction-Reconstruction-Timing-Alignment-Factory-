@@ -28,6 +28,40 @@ inline juce::String recoveryNotice(uint32_t reasons, bool hasCopy)
 /// modification id.
 using TrackId = std::string;
 
+/// The three sync controls; the Logic plug-in exposes them as host-automatable parameters.
+enum class SyncControl
+{
+    Align,     ///< 0 / 1: align this track to the lead
+    Tightness, ///< 0..1
+    Feel       ///< 0..1
+};
+
+/// What a track's lane header says about auto-lead and alignment.
+enum class SyncBadge
+{
+    None,
+    Lead,     ///< this track is the lead
+    Aligning, ///< waiting for the lead's audio to settle, or aligning now
+    Aligned,  ///< an aligned layer is really playing
+    InTime,   ///< already in time with the lead: left alone
+    Failed    ///< could not align (the Inspector says why)
+};
+
+/// The Inspector's "Lead" page: everything it shows and the state of its controls, in one value.
+struct SyncView
+{
+    bool enabled = true; ///< "Align to lead"
+    double tightness = 0.85, feel = 0.35;
+    bool isLead = false;
+    bool leadIsManual = false; ///< the lead was chosen with Make lead (not elected)
+    bool canMakeLead = false;  ///< needs a capture on this track
+    bool failed = false;       ///< the line below is an error (amber)
+    SyncBadge badge = SyncBadge::None;
+    juce::String leadName;     ///< empty: no lead yet
+    int otherPeers = 0;
+    juce::String line;         ///< the status sentence; shown whole, wrapped, never truncated
+};
+
 /// What the workspace needs to know about one track at one moment. Built on the message thread.
 struct TrackSnapshot
 {
@@ -45,6 +79,7 @@ struct TrackSnapshot
     bool canUndo = false, canRedo = false;
     bool outputPending = false; ///< a render of this track is queued or running
     bool muted = false, soloed = false;
+    SyncBadge syncBadge = SyncBadge::None;
 };
 
 /// The editor's window onto the document. ARA-free so the workspace can be tested headless; the plug-in
@@ -84,6 +119,16 @@ public:
     virtual bool recoveryHasCopy() const { return false; }
     virtual bool acceptRecovery() { return false; }
     virtual void dismissRecovery() {}
+
+    /// Auto-lead and alignment (the Logic plug-in). When unavailable the Inspector shows only the note page.
+    virtual bool syncAvailable() const { return false; }
+    virtual SyncView syncView() { return {}; }
+    /// A control moved. `begin` / `end` bracket a drag so the host records one automation gesture.
+    virtual void setSyncValue(SyncControl, double) {}
+    virtual void syncGesture(SyncControl, bool /*begin*/) {}
+    /// "Make lead": this track becomes the lead of the group (saved with the project). "Use auto": back to the election.
+    virtual void makeLead() {}
+    virtual void useAutoLead() {}
 
     /// A short line for the status area ("Analysing Vox 1: 43%", recovery notices ...). Empty is fine.
     virtual juce::String statusLine() { return {}; }
