@@ -669,8 +669,14 @@ void VocalSync::runAlign(const Job& job, EstCache& cache)
                 cache.est.push_back(e);
                 continue;
             }
+            if (static_cast<double>(w1 - w0) > cfg_.maxWindowSec * sr)
+            {
+                e.reason = "the overlap with the lead is too long to align at once (over " + num(std::round(cfg_.maxWindowSec / 60.0)) + " minutes)";
+                cache.est.push_back(e);
+                continue;
+            }
             std::vector<float> leadMono;
-            const CaptureRead rr = readCaptureMono(job.leadPath, w0 - job.leadOrigin, w1 - w0, leadMono);
+            const CaptureRead rr = readCaptureMono(job.leadPath, w0 - job.leadOrigin, w1 - w0, leadMono, cfg_.capturesRoot);
             if (!rr.ok)
             {
                 e.reason = "could not read the lead's capture: " + rr.error;
@@ -755,6 +761,18 @@ void VocalSync::runAlign(const Job& job, EstCache& cache)
         if (!an)
             return; // cancelled
         TimeMap local = blendWarp(e.full, job.tightness, job.feel, sr);
+        {
+            // Where the follower has audio on both sides of a section edge, the aligned copy is crossfaded with
+            // the unaligned one there: bring the shift to nothing so the two copies coincide. The start or end
+            // of the follower's own audio has nothing beside it and keeps its shift.
+            bool audioBeforeStart = false, audioAfterEnd = false;
+            for (const auto& sp : own.spans)
+            {
+                audioBeforeStart = audioBeforeStart || (sp.first < a && sp.second > a);
+                audioAfterEnd = audioAfterEnd || (sp.first < b && sp.second > b);
+            }
+            local = taperEnds(local, a, b, sr, audioBeforeStart, audioAfterEnd, cfg_.edgeTaperSec);
+        }
         for (auto& k : local.srcToOut)
         {
             k.first -= r0;

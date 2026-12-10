@@ -162,7 +162,7 @@ struct Instance
     std::unique_ptr<PeerRegistry> peers;
     std::unique_ptr<VocalSync> sync;
 
-    Instance(const std::filesystem::path& root, const std::string& name, double settle = 0.05)
+    Instance(const std::filesystem::path& root, const std::string& name, double settle = 0.05, double maxWindowSec = 0.0)
     {
         engine = std::make_unique<CaptureEngine>(engineCfg(root / ("cap-" + name)));
         engine->prepare(kSr, 512, 1);
@@ -174,6 +174,8 @@ struct Instance
         sc.settleSeconds = settle;
         sc.fastSettleSeconds = settle;
         sc.retrySeconds = 0.2;
+        if (maxWindowSec > 0.0)
+            sc.maxWindowSec = maxWindowSec;
         sync = std::make_unique<VocalSync>(*engine, *peers, sc);
         sync->setTrackName(name);
     }
@@ -342,6 +344,33 @@ TEST_CASE("capture reader: reads another instance's capture read-only, tolerates
     }
 }
 
+TEST_CASE("capture reader: confined to a root, and a link named capture.wav is not followed", "[vocalsync][reader][hostile]")
+{
+    TempDir dir, elsewhere;
+    CaptureStore store;
+    REQUIRE(store.create(dir.path, 48000.0, 1) == CaptureStore::OpenResult::Ok);
+    std::vector<float> l(500, 0.5f);
+    const float* in[1] = {l.data()};
+    REQUIRE(store.write(0, in, 1, 500));
+    const auto path = dir.path / CaptureStore::kFileName;
+    std::vector<float> out;
+
+    // inside the root: fine (the root may be given with the capture's folder as a sub-folder)
+    CHECK(readCaptureMono(path, 0, 100, out, dir.path.parent_path()).ok);
+    CHECK(readCaptureMono(path, 0, 100, out, dir.path).ok);
+    // outside the root: refused, with a reason
+    const auto bad = readCaptureMono(path, 0, 100, out, elsewhere.path);
+    CHECK_FALSE(bad.ok);
+    CHECK(bad.error.find("outside") != std::string::npos);
+    // a path that climbs out with .. is resolved first, so it cannot sneak past
+    CHECK_FALSE(readCaptureMono(elsewhere.path / ".." / dir.path.filename() / CaptureStore::kFileName, 0, 100, out, elsewhere.path).ok);
+    // a symbolic link named capture.wav is never followed, even inside the root
+    std::filesystem::create_directories(elsewhere.path / "link");
+    std::filesystem::create_symlink(path, elsewhere.path / "link" / CaptureStore::kFileName);
+    CHECK_FALSE(readCaptureMono(elsewhere.path / "link" / CaptureStore::kFileName, 0, 100, out).ok);
+    CHECK_FALSE(readCaptureMono(elsewhere.path / "link" / CaptureStore::kFileName, 0, 100, out, elsewhere.path).ok);
+}
+
 TEST_CASE("vocal sync: a follower is aligned to the lead and plays in time", "[vocalsync][integration]")
 {
     TempDir dir;
@@ -468,6 +497,34 @@ TEST_CASE("vocal sync: a re-taken lead over the same ranges is re-estimated, nev
     const double err = medianOnsetErrorMs(s, dbl.play(s.folTl, false), take2.data[0]);
     INFO("onset error against the re-taken lead " << err << " ms");
     CHECK(err < 15.0);
+}
+
+TEST_CASE("vocal sync: an overlap longer than the cap fails once, says why, and is not retried", "[vocalsync][integration]")
+{
+    TempDir dir;
+    const Session s = makeSession(0.35, 1.0);
+    Instance lead(dir.path, "Lead"), dbl(dir.path, "Dbl", 0.05, 3.0); // 12 s of overlap against a 3 s cap
+    lead.play(s.leadTl);
+    dbl.play(s.folTl);
+    REQUIRE(lead.engine->waitUntilSettled(kWait));
+    REQUIRE(dbl.engine->waitUntilSettled(kWait));
+    REQUIRE(pumpUntil({&lead, &dbl}, [&] { return dbl.sync->status().state == SyncState::Failed; }));
+    const SyncStatus st = dbl.sync->status();
+    INFO(st.line());
+    CHECK(st.detail.find("too long") != std::string::npos);
+    CHECK(st.detail.find("bad range") == std::string::npos);
+    CHECK(dbl.engine->alignedLayer() == nullptr);
+    // not transient: it stays failed for the same input (a retry would flip the state through Running)
+    bool leftFailed = false;
+    const auto end = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < end)
+    {
+        lead.pump();
+        dbl.pump();
+        leftFailed = leftFailed || dbl.sync->status().state != SyncState::Failed;
+        std::this_thread::sleep_for(10ms);
+    }
+    CHECK_FALSE(leftFailed);
 }
 
 TEST_CASE("vocal sync: hostile - one instance, unrelated material, a vanishing peer, a corrupt capture", "[vocalsync][hostile][integration]")

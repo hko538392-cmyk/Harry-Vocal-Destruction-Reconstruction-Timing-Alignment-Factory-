@@ -24,6 +24,9 @@ struct CaptureRead
 
 /// Mono mix (equal-weight average of the channels) of capture frames [start, start + n) into `out`
 /// (resized to n; frames beyond the end of the file are zero). `path` must be an absolute path whose
-/// file name is capture.wav. At most 1 << 27 frames per call.
-CaptureRead readCaptureMono(const std::filesystem::path& path, int64_t start, int64_t n, std::vector<float>& out);
+/// file name is capture.wav and which is not a symbolic link. At most 1 << 27 frames per call. When `root` is
+/// not empty the file must also lie inside it (after resolving links in the directories above it): the path
+/// comes from another instance's heartbeat file, which is not trusted.
+CaptureRead readCaptureMono(const std::filesystem::path& path, int64_t start, int64_t n, std::vector<float>& out,
+                            const std::filesystem::path& root = {});
 } // namespace hvda::plugin

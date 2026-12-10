@@ -745,4 +745,35 @@ TimeMap blendWarp(const TimeMap& full, double tightness, double feel, double sr,
     }
     return out;
 }
+
+TimeMap taperEnds(const TimeMap& map, int64_t a, int64_t b, double sr, bool taperStart, bool taperEnd, double minTaperSec, double maxTaperSec)
+{
+    TimeMap out;
+    if (map.srcToOut.empty() || !(sr > 0.0) || b <= a)
+        return out;
+    const double half = 0.5 * static_cast<double>(b - a);
+    const auto lengthAt = [&](int64_t x) {
+        const double d = std::fabs(map.outAtExact(static_cast<double>(x)) - static_cast<double>(x)) / sr;
+        const double sec = std::min(maxTaperSec, std::max(minTaperSec, 4.0 * d));
+        return std::max(1.0, std::min(sec * sr, half));
+    };
+    const double ta = taperStart ? lengthAt(a) : 0.0, tb = taperEnd ? lengthAt(b) : 0.0;
+    const auto ramp = [](double u) { return u <= 0.0 ? 0.0 : u >= 1.0 ? 1.0 : 0.5 - 0.5 * std::cos(detail::kFftPi * u); };
+    out.srcToOut.reserve(map.srcToOut.size());
+    int64_t last = std::numeric_limits<int64_t>::min();
+    for (const auto& k : map.srcToOut)
+    {
+        const double x = static_cast<double>(k.first);
+        double w = 1.0;
+        if (taperStart)
+            w *= ramp((x - static_cast<double>(a)) / ta);
+        if (taperEnd)
+            w *= ramp((static_cast<double>(b) - x) / tb);
+        int64_t o = k.first + static_cast<int64_t>(std::llround(static_cast<double>(k.second - k.first) * w));
+        o = std::max(o, last);
+        last = o;
+        out.srcToOut.emplace_back(k.first, o);
+    }
+    return out;
+}
 } // namespace hvda

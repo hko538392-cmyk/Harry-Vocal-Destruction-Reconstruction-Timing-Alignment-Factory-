@@ -231,3 +231,47 @@ TEST_CASE("blendWarp: tightness and feel", "[sync][blend]")
         }
     CHECK(blendWarp(TimeMap{}, 1.0, 0.0, sr).srcToOut.empty());
 }
+
+TEST_CASE("taperEnds: the shift fades to nothing where the section meets unshifted audio", "[sync][blend]")
+{
+    const double sr = 24000.0;
+    const int64_t a = static_cast<int64_t>(2.0 * sr), b = static_cast<int64_t>(8.0 * sr);
+    TimeMap full; // a constant 40 ms shift
+    for (int64_t x = 0; x <= static_cast<int64_t>(10 * sr); x += 480)
+        full.srcToOut.emplace_back(x, x + static_cast<int64_t>(0.04 * sr));
+    const auto shiftAt = [&](const TimeMap& m, double t) { return (m.outAtExact(t * sr) - t * sr) / sr; };
+
+    const TimeMap both = taperEnds(full, a, b, sr, true, true);
+    CHECK(std::fabs(shiftAt(both, 2.0)) < 1.0e-3);          // no shift at either edge: both copies coincide
+    CHECK(std::fabs(shiftAt(both, 8.0)) < 1.0e-3);
+    CHECK(shiftAt(both, 2.125) > 0.01);                      // and it comes in smoothly
+    CHECK(shiftAt(both, 2.125) < 0.03);
+    CHECK(std::fabs(shiftAt(both, 5.0) - 0.04) < 1.0e-3);   // the middle is untouched
+    // an edge that is the start / end of the audio keeps its shift
+    const TimeMap hiOnly = taperEnds(full, a, b, sr, false, true);
+    CHECK(std::fabs(shiftAt(hiOnly, 2.0) - 0.04) < 1.0e-3);
+    CHECK(std::fabs(shiftAt(hiOnly, 8.0)) < 1.0e-3);
+    const TimeMap none = taperEnds(full, a, b, sr, false, false);
+    CHECK(std::fabs(shiftAt(none, 2.0) - 0.04) < 1.0e-3);
+    CHECK(std::fabs(shiftAt(none, 8.0) - 0.04) < 1.0e-3);
+    // a big shift gets a longer, gentler taper: the stretch stays modest
+    TimeMap big;
+    for (int64_t x = 0; x <= static_cast<int64_t>(10 * sr); x += 480)
+        big.srcToOut.emplace_back(x, x + static_cast<int64_t>(0.3 * sr));
+    const TimeMap bt = taperEnds(big, a, b, sr, true, true);
+    double maxSlope = 0.0;
+    for (size_t i = 1; i < bt.srcToOut.size(); ++i)
+    {
+        REQUIRE(bt.srcToOut[i].second >= bt.srcToOut[i - 1].second);
+        const double dx = static_cast<double>(bt.srcToOut[i].first - bt.srcToOut[i - 1].first);
+        if (dx > 0)
+            maxSlope = std::max(maxSlope, static_cast<double>(bt.srcToOut[i].second - bt.srcToOut[i - 1].second) / dx);
+    }
+    CHECK(maxSlope < 1.6);
+    CHECK(std::fabs(shiftAt(bt, 2.0)) < 1.0e-3);
+    // a section shorter than two tapers still works and stays monotone
+    const TimeMap tiny = taperEnds(full, a, a + 6000, sr, true, true);
+    for (size_t i = 1; i < tiny.srcToOut.size(); ++i)
+        REQUIRE(tiny.srcToOut[i].second >= tiny.srcToOut[i - 1].second);
+    CHECK(taperEnds(TimeMap{}, a, b, sr, true, true).srcToOut.empty());
+}

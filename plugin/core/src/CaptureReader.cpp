@@ -48,7 +48,7 @@ bool preadAll(int fd, void* dst, size_t n, int64_t off)
 }
 } // namespace
 
-CaptureRead readCaptureMono(const std::filesystem::path& path, int64_t start, int64_t n, std::vector<float>& out)
+CaptureRead readCaptureMono(const std::filesystem::path& path, int64_t start, int64_t n, std::vector<float>& out, const std::filesystem::path& root)
 {
     CaptureRead r;
     out.clear();
@@ -62,7 +62,20 @@ CaptureRead readCaptureMono(const std::filesystem::path& path, int64_t start, in
         r.error = "unexpected capture path";
         return r;
     }
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); // no flock: never disturbs the writer
+    if (!root.empty())
+    {
+        std::error_code ec;
+        const auto dir = std::filesystem::canonical(path.parent_path(), ec);
+        const auto top = ec ? std::filesystem::path() : std::filesystem::canonical(root, ec);
+        const auto rel = ec ? std::filesystem::path() : dir.lexically_relative(top);
+        if (ec || rel.empty() || *rel.begin() == "..")
+        {
+            r.error = "the capture is outside the captures folder";
+            return r;
+        }
+    }
+    // no flock: never disturbs the writer. O_NOFOLLOW: a link named capture.wav is not followed.
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
     {
         r.error = std::string("open: ") + std::strerror(errno);
