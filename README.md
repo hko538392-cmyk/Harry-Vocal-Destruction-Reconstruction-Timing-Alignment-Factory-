@@ -100,6 +100,8 @@ under the AGPLv3 terms. The [ARA SDK](https://github.com/Celemony/ARA_SDK) (Apac
 and the other libraries listed in [docs/DEVELOPING.md](docs/DEVELOPING.md#dependencies) are permissive and keep
 their own licences.
 
+The build uses JUCE 9.0.7. JUCE 9 is dual-licensed (AGPLv3 / JUCE 9 EULA); see JUCE's own licence files in `JUCE/`.
+
 Your own audio is yours. Using HVDA to process it puts no licence conditions on your recordings or mixes.
 
 Copyright (C) 2026 HVDA contributors.

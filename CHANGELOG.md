@@ -5,6 +5,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Nothing has been
 
 ## [Unreleased]
 
+### Changed
+
+- **JUCE 9.0.7:** the JUCE submodule moves from 8.0.17 to the upstream 9.0.7 tag. No source changes were needed;
+  plug-in ids and state formats are unchanged.
+
 ### Added
 
 - **Licence:** HVDA is now AGPL-3.0-or-later (see `LICENSE`), matching JUCE's open-source terms.

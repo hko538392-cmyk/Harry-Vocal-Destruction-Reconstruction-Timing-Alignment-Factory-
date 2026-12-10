@@ -1,5 +1,5 @@
 # Third-party dependencies. Everything is built from source; no prebuilt binaries.
-#   JUCE                    git submodule  ./JUCE                      (8.0.17-security)
+#   JUCE                    git submodule  ./JUCE                      (9.0.7)
 #   ARA SDK                 git submodule  third_party/ARA_SDK         (releases/2.2.0, recursive)
 #   pluginval               git submodule  third_party/pluginval       (v1.0.4, source only)
 #   dr_wav                  vendored       third_party/dr_libs
