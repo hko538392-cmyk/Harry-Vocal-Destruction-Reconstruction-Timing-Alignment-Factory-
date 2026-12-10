@@ -1,60 +1,91 @@
-# HVDA (Harry Vocal Destruction Agency)
+# HVDA: Harry Vocal Destruction Agency
 
-JUCE 8 + ARA 2 vocal-editing plugins for macOS (HVDA Editor, HVDA Live). AU first, VST3 second.
-Design and plan: `docs/superpowers/`.
+Vocal editing plugins for macOS, built around one idea: tune and tighten a whole vocal stack (lead, doubles,
+harmonies) in one place, without bouncing files or leaving your DAW.
 
-## Getting started
+> **Status: pre-release (0.1.0).** The plugins build, pass `pluginval` (strictness 5) and `auval`, and the
+> automated tests pass on two Macs. **They have not yet been tested in a real Logic Pro session.** See
+> [Status and what is verified](#status-and-what-is-verified) before using them on paid work.
 
-```sh
-git clone --recursive <repo>            # or: git submodule update --init --recursive
-ln -sf ../../scripts/check_no_audio.sh .git/hooks/pre-commit   # corpus hygiene hook
-scripts/build.sh                        # Release, universal arm64+x86_64, runs ctest
-scripts/ci.sh                           # all CI configs locally (universal, ASan/UBSan, TSan)
-```
+![Stack view: four vocal takes on one screen, pitch editor below](docs/images/editor-stack.png)
 
-Toolchain: Apple Command Line Tools (no full Xcode), CMake >= 3.22, Unix Makefiles (or Ninja if installed).
-Options: `HVDA_BUILD_PLUGIN` (ON; no-op until `plugin/` exists), `HVDA_BUILD_SPIKE` (OFF),
-`HVDA_SANITIZE=none|asan|tsan` (sanitizers require a single-arch `-DCMAKE_OSX_ARCHITECTURES=$(uname -m)`).
+*Screenshots use synthetic example takes, not real recordings.*
 
-## Dependencies (all permissive, built from source)
+## What is in the box
 
-| Dependency | How | Pin |
+| Plugin | What it is | State |
 |---|---|---|
-| JUCE | submodule `JUCE/` | `8.0.17-security` |
-| ARA SDK | submodule `third_party/ARA_SDK` (recursive) | `releases/2.2.0` |
-| pluginval | submodule `third_party/pluginval` (source) | `v1.0.4` |
-| dr_wav | vendored `third_party/dr_libs` | dr_libs `dfbebc3` |
-| signalsmith-stretch | vendored `third_party/signalsmith-stretch` | `1.4.0` |
-| signalsmith-linear (stretch's FFT dependency) | vendored `third_party/signalsmith-linear` | `0.6.6` |
-| Catch2 | CMake FetchContent | `v3.7.1` |
+| **HVDA Editor for Logic** | Works in native Logic Pro with no ARA. Put it on a vocal track and play the track once: it captures the audio, finds the notes, and lets you retune them. With several instances it also finds the lead vocal and lines the others up to it. | Working; not yet checked in Logic itself |
+| **HVDA Editor** | The same editor as an ARA 2 plugin, for hosts that support ARA. | Working; verified with the ARA test host's adapter only |
+| **HVDA Live** | Low-latency live correction. | Placeholder: passes audio through, does nothing yet |
 
-Note: signalsmith-stretch 1.4.0 depends on `signalsmith-linear`, not the older `signalsmith-dsp`, so the former is vendored.
+Formats: Audio Unit (AU) and VST3. Mono and stereo. macOS 11 or later, Apple Silicon and Intel.
 
-Never commit audio. `scripts/check_no_audio.sh` (pre-commit and CI) rejects RIFF/WAVE, FORM/AIFF, ID3 and files over 1 MB.
+## What it does for a mix
 
-## Toolchain proof (Command Line Tools only, no Xcode)
+- **Retune notes by ear and by eye.** Click a note, drag it, or turn the knob. Every change is one undo step.
+  Press **A ORIGINAL** or **B PROCESSED** to compare. See the [tutorial](docs/TUTORIAL.md).
+- **Auto-lead.** Instances on different vocal tracks find each other, score each track (how much is voiced, how
+  steady, level, dryness, length) and pick the lead. You can override with **Make lead**.
+- **Align doubles and harmonies to the lead.** Two controls: **Tightness** (how far the timing moves toward the
+  lead) and **Feel** (how much of the singer's own looseness is kept). Both are host-automatable. Timing only for
+  now; aligning pitch is not built.
+- **Honest status.** The panel says what is happening: waiting for other vocals, aligning, aligned, already in
+  time, or why it failed, in full sentences. A lane is marked ALIGNED only when an aligned take is really playing.
+- **No latency.** The Logic plugin reports zero latency, so there is no delay compensation to set.
+- **Your audio stays yours.** Captures are written to your own disk (see [where files live](docs/FAQ.md#where-does-it-store-things)).
+  The plugin's own code opens no network connections.
 
-### pluginval: builds and runs
+![Lead page: aligned to the lead, with Tightness and Feel](docs/images/lead-aligned.png)
 
-```sh
-git submodule update --init --recursive third_party/pluginval   # then: git -C third_party/pluginval checkout v1.0.4 (if not on the pin)
-cmake -S third_party/pluginval -B /tmp/pluginval-build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/pluginval-build --parallel 8        # ~30 s on an M-series Mac
-/tmp/pluginval-build/pluginval_artefacts/Release/pluginval.app/Contents/MacOS/pluginval --version   # pluginval - 1.0.4
-```
+When something cannot work, it says so and changes nothing in your recording:
 
-Build out of tree; the submodule's own tree stays clean.
+![Lead page showing a failure reason in full](docs/images/lead-failed.png)
 
-### ARA SDK `ARA_Examples/TestHost`: BLOCKED without full Xcode
+## Status and what is verified
 
-```sh
-cmake -S third_party/ARA_SDK/ARA_Examples -B /tmp/ara-examples -G "Unix Makefiles"
-# CMake Error at CMakeLists.txt:38 (message):
-#   CMake support for Apple platforms is currently limited to Xcode, add '-G Xcode'.
-cmake -S third_party/ARA_SDK/ARA_Examples -B /tmp/ara-examples-x -G Xcode
-# -- The C compiler identification is unknown
-# CMake Error at CMakeLists.txt:153 (project): No CMAKE_C_COMPILER could be found.
-```
+| Check | Result |
+|---|---|
+| Automated tests (281) in Release, AddressSanitizer and ThreadSanitizer builds | Pass, on two Macs |
+| `pluginval` strictness 5 on all three VST3 plugins | Pass |
+| `auval` on all three Audio Units | Pass |
+| Logic plugin loaded out of process (how Logic hosts AUs): audio passes through, capture is written, saved state holds references only | Pass |
+| Two instances discovering each other | Pass |
+| Real-time safety of the audio thread (no allocation, no locks) in the new overlay | Tested |
+| **Native Logic Pro session** | **Not yet tested** |
+| Other DAWs (Ableton Live, Cubase, Reaper, Pro Tools) | Not tested |
+| Steinberg VST3 validator | Not run |
+| Builds are notarised for distribution | No (see [install notes](docs/INSTALL.md)) |
 
-The ARA examples' CMake hard-requires the Xcode generator on Apple platforms, and `xcode-select -p`
-points at `/Library/Developer/CommandLineTools`. No workaround applied. Decision for full Xcode is Harry's.
+Run the checks yourself: [docs/DEVELOPING.md](docs/DEVELOPING.md).
+
+## Install
+
+Pre-built downloads are not published yet. To build and install on your own Mac, follow
+[docs/INSTALL.md](docs/INSTALL.md). It is written for people who have not used a compiler before.
+
+## Documentation
+
+- [Tutorial: capture, retune, auto-lead and alignment](docs/TUTORIAL.md)
+- [Install and first launch](docs/INSTALL.md)
+- [FAQ and troubleshooting](docs/FAQ.md)
+- [Developing and testing](docs/DEVELOPING.md)
+- [Design: auto-lead and vocal sync](docs/superpowers/specs/2026-12-09-auto-lead-design.md)
+- [Changelog](CHANGELOG.md)
+
+## Reporting a problem
+
+Use the [bug report form](https://github.com/hko538392-cmyk/Harry-Vocal-Destruction-Reconstruction-Timing-Alignment-Factory-/issues/new/choose).
+It asks for your host, versions and the plugin's log, which is what makes a bug fixable. Please do not attach
+vocal recordings to public issues unless they are yours to share.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
+
+## Licence
+
+No licence has been chosen yet, so by default all rights are reserved. A licence will be added before any
+public release. The project builds on [JUCE](https://juce.com) (AGPLv3 or commercial), the
+[ARA SDK](https://github.com/Celemony/ARA_SDK) (Apache 2.0), signalsmith-stretch (MIT) and other permissive
+libraries listed in [docs/DEVELOPING.md](docs/DEVELOPING.md#dependencies).
