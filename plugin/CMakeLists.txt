@@ -1,10 +1,11 @@
-# HVDA Editor (ARA, AU + VST3), HVDA Editor for Logic (non-ARA auto-capture, AU + VST3) and HVDA Live
-# (stub, AU + VST3).
+# HVDA Editor (ARA, AU + VST3) and HVDA Editor for Logic (non-ARA auto-capture, AU + VST3).
+# HVDA Live (stub, AU + VST3) is only built with -DHVDA_BUILD_LIVE=ON (default OFF: placeholder, not shipped).
 # IDs, codes and buses are pinned by the global constraints; never derive them from the bundle ID.
 # The framework-free core (plugin/core) is added by the top-level CMakeLists in every config.
 
 juce_set_ara_sdk_path("${CMAKE_SOURCE_DIR}/third_party/ARA_SDK")
 
+option(HVDA_BUILD_LIVE "Also build the HVDA Live placeholder plugin (not part of the shipped set)" OFF)
 option(HVDA_DEBUG_HOOKS "Editor debug buttons for host testing (edit first notes, corrupt next store)" OFF)
 option(HVDA_DEBUG_CORRUPT_NEXT_STORE
        "Host-testing hook: corrupt the next ARA store when HVDA_DEBUG_CORRUPT_NEXT_STORE=1 is set or the marker file exists"
@@ -42,24 +43,26 @@ target_sources(HvdaEditor PRIVATE
   editor/EditorRenderer.cpp
   editor/EditorView.cpp)
 
-juce_add_plugin(HvdaLive
-  VERSION "${PROJECT_VERSION}"
-  COMPANY_NAME "${HVDA_COMPANY}"
-  PRODUCT_NAME "HVDA Live"
-  BUNDLE_ID com.hvda.live
-  PLUGIN_MANUFACTURER_CODE Hvda
-  PLUGIN_CODE Hvlv
-  FORMATS AU VST3
-  IS_SYNTH FALSE
-  NEEDS_MIDI_INPUT FALSE
-  NEEDS_MIDI_OUTPUT FALSE
-  IS_MIDI_EFFECT FALSE
-  EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-  COPY_PLUGIN_AFTER_BUILD FALSE
-  AU_MAIN_TYPE kAudioUnitType_Effect
-  VST3_CATEGORIES Fx)
+if(HVDA_BUILD_LIVE)
+  juce_add_plugin(HvdaLive
+    VERSION "${PROJECT_VERSION}"
+    COMPANY_NAME "${HVDA_COMPANY}"
+    PRODUCT_NAME "HVDA Live"
+    BUNDLE_ID com.hvda.live
+    PLUGIN_MANUFACTURER_CODE Hvda
+    PLUGIN_CODE Hvlv
+    FORMATS AU VST3
+    IS_SYNTH FALSE
+    NEEDS_MIDI_INPUT FALSE
+    NEEDS_MIDI_OUTPUT FALSE
+    IS_MIDI_EFFECT FALSE
+    EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+    COPY_PLUGIN_AFTER_BUILD FALSE
+    AU_MAIN_TYPE kAudioUnitType_Effect
+    VST3_CATEGORIES Fx)
 
-target_sources(HvdaLive PRIVATE live/PluginProcessor.cpp)
+  target_sources(HvdaLive PRIVATE live/PluginProcessor.cpp)
+endif()
 
 # HVDA Editor for Logic: native Logic Pro hosts AUs out of process, where ARA is unavailable, so this
 # separate plug-in captures the track on first playback instead (CaptureEngine, plugin/core) and shares
@@ -85,7 +88,11 @@ juce_add_plugin(HvdaLogic
 
 target_sources(HvdaLogic PRIVATE logic/LogicProcessor.cpp logic/LogicEditor.cpp)
 
-foreach(t HvdaEditor HvdaLive HvdaLogic)
+set(hvda_plugin_targets HvdaEditor HvdaLogic)
+if(HVDA_BUILD_LIVE)
+  list(APPEND hvda_plugin_targets HvdaLive)
+endif()
+foreach(t ${hvda_plugin_targets})
   target_compile_definitions(${t} PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
