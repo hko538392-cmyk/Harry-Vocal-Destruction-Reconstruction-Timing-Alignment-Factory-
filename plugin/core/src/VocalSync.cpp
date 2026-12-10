@@ -114,6 +114,19 @@ AudioBuffer renderWarpedSpan(const AnalysedSource& an, const TimeMap& map, int64
 
 // ---------------------------------------------------------------------------------------------
 
+/// "size@write-time" of a file, or "?" when it cannot be read. Changes whenever the file is appended to or rewritten.
+static std::string fileStamp(const std::filesystem::path& p)
+{
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(p, ec);
+    if (ec)
+        return "?";
+    const auto t = std::filesystem::last_write_time(p, ec);
+    if (ec)
+        return "?";
+    return std::to_string(static_cast<unsigned long long>(size)) + "@" + std::to_string(static_cast<long long>(t.time_since_epoch().count()));
+}
+
 struct VocalSync::IntervalEst
 {
     int64_t ta = 0, tb = 0; ///< timeline samples
@@ -395,7 +408,13 @@ void VocalSync::tick()
             else
             {
                 want = true;
-                estSig = dec.key + "|" + leadEntry->rec.capturePath;
+                // Everything the estimate is computed from: the lead's capture (path, and size + write time so a
+                // rewritten take over the same ranges is noticed), where it sits on the timeline, and this
+                // track's own analysed audio. Tightness / Feel / edits are deliberately not part of it.
+                char c[160];
+                std::snprintf(c, sizeof c, "|%lld|%.1f|%p|", static_cast<long long>(leadEntry->rec.origin), leadEntry->rec.sampleRate,
+                              static_cast<const void*>(src.analysis.get()));
+                estSig = dec.key + "|" + leadEntry->rec.capturePath + c + fileStamp(leadEntry->rec.capturePath);
                 for (const auto& i : overlap)
                     estSig += "|" + std::to_string(i.first) + "-" + std::to_string(i.second);
                 char b[96];

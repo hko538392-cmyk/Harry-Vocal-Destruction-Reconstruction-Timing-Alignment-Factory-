@@ -402,6 +402,8 @@ void CaptureEngine::process(float* const* io, int channels, int n, const Capture
         wasPlaying_ = false;
         gapPending_ = true;
         fadeNext_ = std::numeric_limits<int64_t>::min(); // the next output starts fresh (no fade into it)
+        dcNext_ = std::numeric_limits<int64_t>::min();
+        dcLeft_ = 0;
         return; // pass-through
     }
     wasPlaying_ = true;
@@ -444,6 +446,7 @@ void CaptureEngine::process(float* const* io, int channels, int n, const Capture
         const int64_t capPos = pos - origin_.load(std::memory_order_acquire);
         renderOutput(sub.data(), ch, m, capPos, realtime);
         overlayAligned(sub.data(), ch, m, capPos, realtime);
+        declick(sub.data(), ch, m, capPos);
     }
 }
 
@@ -701,6 +704,7 @@ void CaptureEngine::overlayAligned(float* const* io, int ch, int n, int64_t pos,
     // Audio thread: one RtSlot acquire, pointer / integer compares and a sample loop. No allocation, lock
     // or I/O. Valid only while the render played throughout this block (not muted / overridden / A-B) and
     // the layer still belongs to the core's current samples and edits.
+    ovFirstW_ = ovLastW_ = 0.0;
     if (!renderPlayed_ || ch <= 0 || n <= 0)
         return;
     if (realtime && (core_->auditionOriginal() || !handle_->audible()))
@@ -730,6 +734,10 @@ void CaptureEngine::overlayAligned(float* const* io, int ch, int n, int64_t pos,
             const double w = std::min(1.0, static_cast<double>(std::min(p - it->start + 1, it->end - p)) / fade);
             const double wr = std::sin(w * kHalfPi), wl = std::cos(w * kHalfPi);
             const int i = static_cast<int>(p - pos);
+            if (i == 0)
+                ovFirstW_ = wr;
+            if (i == n - 1)
+                ovLastW_ = wr;
             const size_t k = static_cast<size_t>(p - it->start);
             for (int oc = 0; oc < ch; ++oc)
             {
@@ -751,6 +759,42 @@ void CaptureEngine::overlayAligned(float* const* io, int ch, int n, int64_t pos,
             }
         }
     }
+}
+
+void CaptureEngine::declick(float* const* io, int ch, int n, int64_t pos) noexcept
+{
+    // Audio thread: arithmetic on a few floats. Where the overlay's weight jumps between two contiguous
+    // blocks (a layer published, withdrawn or invalidated; the render starting to play) the output would
+    // step by the alignment shift. Offset the block by the step and let the offset decay linearly.
+    const double rate = hostRate_.load();
+    const int len = std::max(1, static_cast<int>(cfg_.crossfadeSeconds * (rate > 0 ? rate : 48000.0)));
+    const bool contiguous = dcNext_ == pos;
+    if (!contiguous)
+        dcLeft_ = 0;
+    if (dcLeft_ > 0)
+    {
+        const int k = std::min(n, dcLeft_);
+        for (int c = 0; c < ch; ++c)
+            for (int i = 0; i < k; ++i)
+                io[c][i] += dcOff_[static_cast<size_t>(c)] * static_cast<float>(dcLeft_ - i) / static_cast<float>(dcLen_);
+        dcLeft_ -= k;
+    }
+    if (contiguous && std::fabs(ovFirstW_ - dcLastW_) > 0.2)
+    {
+        for (int c = 0; c < ch; ++c)
+            dcOff_[static_cast<size_t>(c)] = dcLast_[static_cast<size_t>(c)] - io[c][0];
+        dcLen_ = len;
+        dcLeft_ = len;
+        const int k = std::min(n, dcLeft_);
+        for (int c = 0; c < ch; ++c)
+            for (int i = 0; i < k; ++i)
+                io[c][i] += dcOff_[static_cast<size_t>(c)] * static_cast<float>(dcLeft_ - i) / static_cast<float>(dcLen_);
+        dcLeft_ -= k;
+    }
+    for (int c = 0; c < ch; ++c)
+        dcLast_[static_cast<size_t>(c)] = io[c][n - 1];
+    dcLastW_ = ovLastW_;
+    dcNext_ = pos + n;
 }
 
 // ---------------------------------------------------------------------------------------------
