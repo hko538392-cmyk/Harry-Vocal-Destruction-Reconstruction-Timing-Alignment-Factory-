@@ -1,0 +1,37 @@
+Required Notice: Copyright (c) 2026 HVDA
+
+HVDA's own source code is licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE):
+free for noncommercial use; commercial use needs the author's permission.
+
+Third-party software
+====================
+
+HVDA builds on the components below. Each keeps its own licence, and its licence text travels with it
+in this repository. The licences named here were read from the files in the repository.
+
+JUCE (JUCE/)
+  Dual-licensed under the AGPLv3 and the commercial JUCE licence (see JUCE/LICENSE.md). Anyone who
+  distributes plugins built with JUCE must comply with JUCE's licence terms or hold a JUCE licence.
+
+ARA SDK (third_party/ARA_SDK/)
+  Celemony Software GmbH. Apache License 2.0 (see third_party/ARA_SDK/NOTICE.txt and
+  third_party/ARA_SDK/ARA_API/LICENSE.txt).
+
+signalsmith-stretch (third_party/signalsmith-stretch/)
+  Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd. MIT License
+  (third_party/signalsmith-stretch/LICENSE.txt).
+
+signalsmith-linear (third_party/signalsmith-linear/)
+  Copyright (c) 2025 Signalsmith Audio. MIT License (third_party/signalsmith-linear/LICENSE.txt).
+
+dr_libs, dr_wav.h (third_party/dr_libs/)
+  Copyright 2020 David Reid. Your choice of public domain (Unlicense) or MIT No Attribution
+  (third_party/dr_libs/LICENSE). Used by tests and tools only, not by the plugins' audio path
+  (see cmake/Dependencies.cmake).
+
+pluginval (third_party/pluginval/)
+  GNU General Public License v3 (third_party/pluginval/LICENSE). A test tool that
+  scripts/validate.sh builds separately and runs against the plugins; it is not linked into them.
+
+Catch2 (test framework) is fetched by CMake when you build the tests; it is not part of the plugins and
+is not stored in this repository.
