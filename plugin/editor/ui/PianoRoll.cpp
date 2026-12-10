@@ -69,7 +69,7 @@ int PianoRoll::noteAt(juce::Point<float> p) const
     for (size_t i = 0; i < notes.size(); ++i)
     {
         const NoteView& n = notes[i];
-        const float off = (drag_.note == static_cast<int>(i)) ? drag_.baseOffset + drag_.deltaCents : t->editedCentsOffset(n.range);
+        const float off = isDragged(*t, n) ? drag_.baseOffset + drag_.deltaCents : t->editedCentsOffset(n.range);
         auto g = blobGeometry(n, off, tm, t->snap.timelineOffset, ax, t->view->refRms);
         if (blobBodyBounds(g).expanded(1.0f).contains(p))
             return static_cast<int>(i);
@@ -88,7 +88,7 @@ void PianoRoll::mouseDown(const juce::MouseEvent& e)
     {
         const NoteView& n = t->view->notes[static_cast<size_t>(idx)];
         ws_.selectNote(n.range);
-        drag_ = {idx, t->editedCentsOffset(n.range), 0.0f, false};
+        drag_ = {idx, t->snap.id, n.range, t->editedCentsOffset(n.range), 0.0f, false};
     }
     else
     {
@@ -122,14 +122,13 @@ void PianoRoll::mouseDrag(const juce::MouseEvent& e)
 
 void PianoRoll::mouseUp(const juce::MouseEvent&)
 {
-    const TrackModel* t = ws_.find(ws_.focusedTrack());
     const Drag d = drag_;
     drag_ = {};
-    if (t != nullptr && t->view && d.note >= 0 && d.moved && std::abs(d.deltaCents) >= 1.0f)
-    {
-        const NoteView& n = t->view->notes[static_cast<size_t>(d.note)];
-        ws_.setNotePitchOffset(t->snap.id, n.range, std::round(d.baseOffset + d.deltaCents));
-    }
+    // Only the track and note that were grabbed, and only while that note still exists.
+    const TrackModel* t = (d.note >= 0 && d.moved && std::abs(d.deltaCents) >= 1.0f) ? ws_.find(d.track) : nullptr;
+    if (t != nullptr && t->view
+        && std::any_of(t->view->notes.begin(), t->view->notes.end(), [&](const NoteView& n) { return n.range == d.range; }))
+        ws_.setNotePitchOffset(t->snap.id, d.range, std::round(d.baseOffset + d.deltaCents));
     repaint();
 }
 
@@ -213,8 +212,7 @@ void PianoRoll::paintCurves(juce::Graphics& g, const TrackModel& t, const PitchA
     };
     for (; nit != view.notes.end() && nit->range.start <= v1; ++nit)
     {
-        const size_t ni = static_cast<size_t>(nit - view.notes.begin());
-        const float offC = (drag_.note == static_cast<int>(ni)) ? drag_.baseOffset + drag_.deltaCents : t.editedCentsOffset(nit->range);
+        const float offC = isDragged(t, *nit) ? drag_.baseOffset + drag_.deltaCents : t.editedCentsOffset(nit->range);
         trace(path, nit->range, offC);
         if (offC != 0.0f)
             trace(sung, nit->range, 0.0f);
@@ -277,8 +275,7 @@ void PianoRoll::paint(juce::Graphics& g)
     auto it = std::lower_bound(view.notes.begin(), view.notes.end(), v0, [](const NoteView& n, int64_t v) { return n.range.end < v; });
     for (; it != view.notes.end() && it->range.start <= v1; ++it)
     {
-        const size_t ni = static_cast<size_t>(it - view.notes.begin());
-        const bool dragging = drag_.note == static_cast<int>(ni);
+        const bool dragging = isDragged(*focus, *it);
         const float offC = dragging ? drag_.baseOffset + drag_.deltaCents : focus->editedCentsOffset(it->range);
         if (offC != 0.0f)
         {

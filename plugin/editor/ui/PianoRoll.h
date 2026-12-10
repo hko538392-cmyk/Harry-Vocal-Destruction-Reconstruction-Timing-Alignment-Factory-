@@ -38,11 +38,19 @@ private:
     Workspace& ws_;
     float low_ = -1200.0f, high_ = 1200.0f;
 
+    // A drag names its note by track and range, not by index: the focused track can change, or be
+    // re-analysed, between mouse-down and mouse-up, and an index would then point at another note.
     struct Drag
     {
-        int note = -1;
+        int note = -1; ///< >= 0 while a note is being dragged
+        TrackId track;
+        SampleRange range{};
         float baseOffset = 0.0f, deltaCents = 0.0f;
         bool moved = false;
     } drag_;
+    bool isDragged(const TrackModel& t, const NoteView& n) const noexcept
+    {
+        return drag_.note >= 0 && t.snap.id == drag_.track && n.range == drag_.range;
+    }
 };
 } // namespace hvda::ui
