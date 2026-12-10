@@ -5,7 +5,7 @@ on:
 
 jobs:
   release-universal:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
