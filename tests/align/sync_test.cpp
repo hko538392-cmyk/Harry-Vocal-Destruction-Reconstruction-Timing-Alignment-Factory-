@@ -189,6 +189,21 @@ TEST_CASE("alignToLead hostile inputs fail with a reason", "[sync][hostile]")
         CHECK_FALSE(r.reason.empty());
 }
 
+TEST_CASE("takes that never sound at the same time are told apart from takes that differ", "[sync][hostile]")
+{
+    // Same phrase, but the lead only sounds in the first 8 s and the follower only after 12 s: there is
+    // nothing to compare, and the message must say that rather than "not the same performance".
+    Pair p = makePair(0.0);
+    std::fill(p.lead.data[0].begin() + static_cast<long>(8.0 * kSr), p.lead.data[0].end(), 0.0f);
+    std::fill(p.fol.data[0].begin(), p.fol.data[0].begin() + static_cast<long>(12.0 * kSr), 0.0f);
+    const auto r = alignToLead(p.lead.data[0].data(), p.lead.frames(), p.fol.data[0].data(), p.fol.frames(), kSr);
+    CHECK_FALSE(r.ok);
+    CHECK(r.reason.find("same time") != std::string::npos);
+    const auto e = estimateOffset(p.lead.data[0].data(), p.lead.frames(), p.fol.data[0].data(), p.fol.frames(), kSr);
+    CHECK_FALSE(e.ok);
+    CHECK(e.reason.find("same time") != std::string::npos);
+}
+
 TEST_CASE("blendWarp: tightness and feel", "[sync][blend]")
 {
     // a map with a 200 ms offset plus a +/- 30 ms wobble (period ~ 0.5 s): the "natural drift"

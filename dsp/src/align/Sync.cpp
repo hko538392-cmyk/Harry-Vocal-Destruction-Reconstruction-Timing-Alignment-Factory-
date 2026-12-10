@@ -428,6 +428,61 @@ Coarse coarseOffset(const Envelope& el, const Envelope& ef, double maxOffsetSec)
 }
 } // namespace
 
+namespace
+{
+/// 0.1 s blocks that carry sound (within 45 dB of the capture's loudest block, and above -90 dBFS).
+std::vector<char> soundingBlocks(const float* x, size_t n, double sr)
+{
+    const size_t blk = std::max<size_t>(1, static_cast<size_t>(0.1 * sr));
+    std::vector<double> rms;
+    for (size_t i = 0; i < n; i += blk)
+    {
+        double acc = 0.0;
+        const size_t e = std::min(n, i + blk);
+        for (size_t k = i; k < e; ++k)
+            acc += static_cast<double>(x[k]) * static_cast<double>(x[k]);
+        rms.push_back(std::sqrt(acc / static_cast<double>(e - i)));
+    }
+    double peak = 0.0;
+    for (double v : rms)
+        peak = std::max(peak, v);
+    const double thr = std::max(3.2e-5, peak * 0.0056);
+    std::vector<char> on(rms.size(), 0);
+    for (size_t i = 0; i < rms.size(); ++i)
+        on[i] = rms[i] >= thr ? 1 : 0;
+    return on;
+}
+
+/// When two captures cannot be matched, say so plainly if the real cause is that they hardly ever sound
+/// at the same time (the follower's sound, allowing 0.5 s of slack, mostly falls where the lead is silent).
+/// Returns an empty string when the overlap looks normal.
+std::string noSharedSoundReason(const float* lead, size_t leadN, const float* follower, size_t followerN, double sr)
+{
+    const std::vector<char> a = soundingBlocks(lead, leadN, sr), b = soundingBlocks(follower, followerN, sr);
+    const int slack = 5; // blocks of 0.1 s
+    size_t folOn = 0, shared = 0;
+    for (size_t i = 0; i < b.size(); ++i)
+    {
+        if (b[i] == 0)
+            continue;
+        ++folOn;
+        const size_t lo = i > static_cast<size_t>(slack) ? i - static_cast<size_t>(slack) : 0;
+        const size_t hi = std::min(a.size(), i + static_cast<size_t>(slack) + 1);
+        for (size_t k = lo; k < hi; ++k)
+            if (a[k] != 0)
+            {
+                ++shared;
+                break;
+            }
+    }
+    if (folOn < 10 || static_cast<double>(shared) >= 0.25 * static_cast<double>(folOn))
+        return {};
+    const auto secs = [](size_t blocks) { return std::to_string(static_cast<int>(std::lround(static_cast<double>(blocks) * 0.1))); };
+    return "the two tracks barely sound at the same time (only " + secs(shared) + " s of the other track's " + secs(folOn) +
+           " s lines up with the lead). Play both tracks through the whole song, or they may be different parts";
+}
+} // namespace
+
 OffsetEstimate estimateOffset(const float* lead, size_t leadN, const float* follower, size_t followerN, double sr,
                               double maxOffsetSec)
 {
@@ -453,7 +508,8 @@ OffsetEstimate estimateOffset(const float* lead, size_t leadN, const float* foll
     out.zscore = c.z;
     if (!c.ok)
     {
-        out.reason = c.reason;
+        const std::string shared = noSharedSoundReason(lead, leadN, follower, followerN, sr);
+        out.reason = shared.empty() ? c.reason : shared;
         return out;
     }
     out.offsetSamples = c.offFrames * el.hop;
@@ -548,7 +604,8 @@ SyncResult alignToLead(const float* lead, size_t leadN, const float* follower, s
     r.confidence = co.rho;
     if (!co.ok)
     {
-        r.reason = co.reason;
+        const std::string shared = noSharedSoundReason(lead, leadN, follower, followerN, sr);
+        r.reason = shared.empty() ? co.reason : shared;
         return r;
     }
     OffsetEstimate oe;
