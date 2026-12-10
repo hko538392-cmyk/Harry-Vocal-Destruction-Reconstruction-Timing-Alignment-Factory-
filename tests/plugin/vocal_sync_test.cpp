@@ -428,6 +428,48 @@ TEST_CASE("vocal sync: Tightness moves the result; a vocal already in time is le
     CHECK(lead2.engine->alignedLayer() == nullptr);
 }
 
+TEST_CASE("vocal sync: a re-taken lead over the same ranges is re-estimated, never answered from the cache", "[vocalsync][integration]")
+{
+    TempDir dir;
+    const Session s = makeSession(0.35, 1.0);
+    Instance lead(dir.path, "Lead"), dbl(dir.path, "Dbl");
+    SyncSettings st;
+    st.tightness = 1.0;
+    st.feel = 0.0;
+    dbl.sync->setSettings(st);
+    lead.play(s.leadTl);
+    dbl.play(s.folTl);
+    REQUIRE(lead.engine->waitUntilSettled(kWait));
+    REQUIRE(dbl.engine->waitUntilSettled(kWait));
+    REQUIRE(pumpUntil({&lead, &dbl}, [&] { return dbl.sync->status().state == SyncState::Aligned; }));
+    pumpUntil({&lead, &dbl}, [] { return false; }, 1500ms); // let the ranges and the state settle: nothing moves from here on
+    REQUIRE(dbl.sync->waitUntilIdle(10000ms));
+    REQUIRE(dbl.sync->status().state == SyncState::Aligned);
+
+    // the lead's capture is rewritten in place with another take (same ranges, same path, same size)
+    const auto syl2 = signals::takeOf(s.leadSyl, 0.12, 1.0, 0.0, 1.0);
+    const AudioBuffer take2 = signals::renderPhrase(syl2, 12.0, kSr, 1.0);
+    const std::filesystem::path file = std::filesystem::path(lead.engine->status().captureDir) / CaptureStore::kFileName;
+    const int64_t frames = (static_cast<int64_t>(std::filesystem::file_size(file)) - 44) / 4;
+    REQUIRE(frames > 0);
+    {
+        std::this_thread::sleep_for(1100ms); // file times may be coarse
+        std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(f.good());
+        f.seekp(44);
+        const int64_t m = std::min<int64_t>(frames, static_cast<int64_t>(take2.data[0].size()));
+        f.write(reinterpret_cast<const char*>(take2.data[0].data()), static_cast<std::streamsize>(m * 4));
+        REQUIRE(f.good());
+    }
+    // a Tightness change asks for a new render; the estimate underneath must follow the new lead audio
+    st.tightness = 0.999;
+    dbl.sync->setSettings(st);
+    REQUIRE(pumpUntil({&lead, &dbl}, [&] { return dbl.sync->status().state == SyncState::Aligned && dbl.sync->waitUntilIdle(100ms); }));
+    const double err = medianOnsetErrorMs(s, dbl.play(s.folTl, false), take2.data[0]);
+    INFO("onset error against the re-taken lead " << err << " ms");
+    CHECK(err < 15.0);
+}
+
 TEST_CASE("vocal sync: hostile - one instance, unrelated material, a vanishing peer, a corrupt capture", "[vocalsync][hostile][integration]")
 {
     TempDir dir;

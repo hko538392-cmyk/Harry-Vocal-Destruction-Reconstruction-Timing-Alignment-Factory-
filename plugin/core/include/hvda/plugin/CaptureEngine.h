@@ -321,6 +321,7 @@ private:
     // audio thread
     void renderOutput(float* const* io, int ch, int n, int64_t pos, bool realtime) noexcept;
     void overlayAligned(float* const* io, int ch, int n, int64_t pos, bool realtime) noexcept;
+    void declick(float* const* io, int ch, int n, int64_t pos) noexcept;
     void offlineWaitFor(int64_t a, int64_t b) noexcept;
 
     Config cfg_;
@@ -351,6 +352,15 @@ private:
     };
     RtSlot<LayerHolder> layer_;
     bool renderPlayed_ = false; ///< audio thread: the last renderOutput block played the render throughout
+    // audio thread: declick of the aligned overlay. The overlay switches on or off between two contiguous
+    // blocks when a layer is published / withdrawn / invalidated or the render starts to play; the output
+    // would then step by the alignment shift. The step is bridged with a decaying offset.
+    double ovFirstW_ = 0.0, ovLastW_ = 0.0;   ///< overlay weight at the first / last sample of the last block
+    double dcLastW_ = 0.0;                    ///< overlay weight at the end of the previous block
+    int64_t dcNext_ = std::numeric_limits<int64_t>::min(); ///< capture sample after the previous block (contiguity)
+    std::array<float, kMaxChannels> dcLast_{}; ///< last output sample of the previous block
+    std::array<float, kMaxChannels> dcOff_{};  ///< offset still to decay, per channel
+    int dcLeft_ = 0, dcLen_ = 1;              ///< samples of the decay left / its length
 
     // ---- engine state (worker / message / core reader threads), guarded by mu_ ----
     mutable CheckedMutex mu_;
