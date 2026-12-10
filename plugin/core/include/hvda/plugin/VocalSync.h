@@ -8,6 +8,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -94,6 +95,12 @@ public:
         std::function<double()> now;    ///< unix seconds; default: the system clock
         SyncParams sync;
         std::chrono::milliseconds renderWait{30000}; ///< how long the worker waits for a pending render of edits
+        /// Another instance's capture is read only from inside this folder (empty: anywhere; tests only).
+        std::filesystem::path capturesRoot;
+        /// One overlap longer than this is not aligned (memory and time grow with it).
+        double maxWindowSec = 1200.0;
+        /// Minimum length of the fade of the shift to nothing at a section edge that has audio beside it.
+        double edgeTaperSec = 0.25;
     };
 
     VocalSync(CaptureEngine& engine, PeerRegistry& peers);

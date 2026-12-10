@@ -1,5 +1,11 @@
 # HVDA: Harry Vocal Destruction Agency
 
+[![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue.svg)](LICENSE)
+[![CI](https://github.com/hko538392-cmyk/Harry-Vocal-Destruction-Reconstruction-Timing-Alignment-Factory-/actions/workflows/ci.yml/badge.svg?branch=hvda%2Fm0-m1-foundation)](https://github.com/hko538392-cmyk/Harry-Vocal-Destruction-Reconstruction-Timing-Alignment-Factory-/actions/workflows/ci.yml)
+
+*The CI badge reflects GitHub's hosted macOS runners, which are not available to this account yet, so it may show
+queued or failing. The real check is `scripts/ci.sh` run on a Mac; see [docs/DEVELOPING.md](docs/DEVELOPING.md).*
+
 Vocal editing plugins for macOS, built around one idea: tune and tighten a whole vocal stack (lead, doubles,
 harmonies) in one place, without bouncing files or leaving your DAW.
 
@@ -85,7 +91,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.
 
 ## Licence
 
-No licence has been chosen yet, so by default all rights are reserved. A licence will be added before any
-public release. The project builds on [JUCE](https://juce.com) (AGPLv3 or commercial), the
-[ARA SDK](https://github.com/Celemony/ARA_SDK) (Apache 2.0), signalsmith-stretch (MIT) and other permissive
-libraries listed in [docs/DEVELOPING.md](docs/DEVELOPING.md#dependencies).
+HVDA is free software under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-or-later).
+You may use, study, change and share it, including the plug-ins you build from it. If you distribute a modified
+version, or let people use one over a network, you must offer them its source under the same licence.
+
+This matches the licence the project builds on: [JUCE](https://juce.com) is AGPLv3 or commercial, and HVDA uses it
+under the AGPLv3 terms. The [ARA SDK](https://github.com/Celemony/ARA_SDK) (Apache 2.0), signalsmith-stretch (MIT)
+and the other libraries listed in [docs/DEVELOPING.md](docs/DEVELOPING.md#dependencies) are permissive and keep
+their own licences.
+
+Your own audio is yours. Using HVDA to process it puts no licence conditions on your recordings or mixes.
+
+Copyright (C) 2026 HVDA contributors.

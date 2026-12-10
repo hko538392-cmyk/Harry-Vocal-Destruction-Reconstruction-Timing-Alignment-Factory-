@@ -849,6 +849,37 @@ TEST_CASE("inspector_lead_page_controls_reach_the_backend", "[workspace][vocalsy
     CHECK_FALSE(findButton(ws, "Make lead")->isEnabled());
 }
 
+TEST_CASE("inspector_slider_double_click_reset_is_one_host_gesture", "[workspace][vocalsync]")
+{
+    Juce j;
+    FakeSyncBackend be;
+    be.set({FakeBackend::track("Vox", 4.0, true, 1)});
+    be.view.canMakeLead = true;
+    Workspace ws;
+    ws.setSize(1100, 700);
+    ws.setBackend(&be);
+    ws.refresh();
+    findButton(ws, "Lead")->onClick();
+    auto* tight = findSlider(ws, "tightness");
+    REQUIRE(tight != nullptr);
+    tight->setValue(0.5, juce::sendNotificationSync);
+    be.gestures.clear();
+    be.sets.clear();
+
+    const auto source = juce::Desktop::getInstance().getMainMouseSource();
+    const juce::MouseEvent ev(source, juce::Point<float>(10.0f, 5.0f), juce::ModifierKeys(), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, tight, tight,
+                              juce::Time::getCurrentTime(), juce::Point<float>(10.0f, 5.0f), juce::Time::getCurrentTime(), 2, false);
+    tight->mouseDoubleClick(ev);
+
+    REQUIRE(be.sets.size() == 1);
+    CHECK(be.sets[0].first == SyncControl::Tightness);
+    CHECK(be.sets[0].second == Catch::Approx(0.85)); // the double-click value
+    // exactly one begin, then the value, then one end: the host records the reset as automation
+    REQUIRE(be.gestures.size() == 2);
+    CHECK(be.gestures[0] == std::make_pair(SyncControl::Tightness, true));
+    CHECK(be.gestures[1] == std::make_pair(SyncControl::Tightness, false));
+}
+
 TEST_CASE("inspector_lead_page_shows_every_state_whole_at_every_size", "[workspace][vocalsync]")
 {
     Juce j;

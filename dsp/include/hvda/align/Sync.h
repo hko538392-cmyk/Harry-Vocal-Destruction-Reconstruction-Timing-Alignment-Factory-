@@ -60,4 +60,12 @@ SyncResult alignToLead(const float* lead, size_t leadN, const float* follower, s
 /// over [firstSample, lastSample] of the input map; the result is monotone non-decreasing.
 TimeMap blendWarp(const TimeMap& full, double tightness, double feel, double sr, double trendSec = 1.5,
                   double stepSec = 0.02);
+
+/// Fades the shift of `map` (d = out - src) to zero toward the ends of the section [a, b), so that where the
+/// aligned copy of a vocal is crossfaded with the unaligned one the two coincide (no comb-filter or doubling).
+/// `taperStart` / `taperEnd` say whether unshifted audio really continues at that edge: an edge that is the
+/// start or the end of the audio itself keeps its shift. The taper lasts at least `minTaperSec`, and grows with
+/// the shift (four times it) up to `maxTaperSec` so a big shift is brought in with a modest stretch. Monotone.
+TimeMap taperEnds(const TimeMap& map, int64_t a, int64_t b, double sr, bool taperStart, bool taperEnd, double minTaperSec = 0.25,
+                  double maxTaperSec = 1.0);
 } // namespace hvda

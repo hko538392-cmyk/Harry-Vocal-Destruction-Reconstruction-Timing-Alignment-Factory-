@@ -59,6 +59,7 @@ private:
     juce::Rectangle<int> header_, knobLabels_, valueWindow_, details_;
     juce::Rectangle<int> leadRow_, tightLabel_, feelLabel_, statusWell_;
     bool updating_ = false;
+    bool sliderDragging_[2] = {false, false}; ///< Tightness, Feel: a drag gesture is open
     bool haveNote_ = false;
     bool syncAvailable_ = false;
     Page page_ = Page::Note;

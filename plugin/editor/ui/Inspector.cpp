@@ -49,18 +49,22 @@ Inspector::Inspector(Workspace& w) : ws_(w)
     tight_.setTooltip("How far this vocal's timing moves toward the lead: 0 leaves it as sung, 100 puts it right on the lead");
     feel_.setTooltip("How much of this singer's own looseness is kept: 0 follows the lead's every move, 100 keeps the natural drift");
     tight_.onDragStart = [this] {
+        sliderDragging_[0] = true;
         if (auto* b = ws_.backend())
             b->syncGesture(SyncControl::Tightness, true);
     };
     tight_.onDragEnd = [this] {
+        sliderDragging_[0] = false;
         if (auto* b = ws_.backend())
             b->syncGesture(SyncControl::Tightness, false);
     };
     feel_.onDragStart = [this] {
+        sliderDragging_[1] = true;
         if (auto* b = ws_.backend())
             b->syncGesture(SyncControl::Feel, true);
     };
     feel_.onDragEnd = [this] {
+        sliderDragging_[1] = false;
         if (auto* b = ws_.backend())
             b->syncGesture(SyncControl::Feel, false);
     };
@@ -126,7 +130,9 @@ void Inspector::sliderMoved(juce::Slider& s, SyncControl c)
     auto* b = ws_.backend();
     if (b == nullptr)
         return;
-    const bool alone = !s.isMouseButtonDown(); // typed, wheel or programmatic: its own host gesture
+    // Inside a drag gesture (a drag, or JUCE's double-click reset, which is wrapped in one) the host already has
+    // a begin/end around this value. Typed, wheel or programmatic changes get their own.
+    const bool alone = !sliderDragging_[c == SyncControl::Tightness ? 0 : 1];
     if (alone)
         b->syncGesture(c, true);
     b->setSyncValue(c, s.getValue());
