@@ -51,7 +51,7 @@ When something cannot work, it says so and changes nothing in your recording:
 
 | Check | Result |
 |---|---|
-| Automated tests (281) in Release, AddressSanitizer and ThreadSanitizer builds | Pass, on two Macs |
+| Automated tests (291) in Release, AddressSanitizer and ThreadSanitizer builds | Pass, on two Macs |
 | `pluginval` strictness 5 on both VST3 plugins | Pass |
 | `auval` on both Audio Units | Pass |
 | Logic plugin loaded out of process (how Logic hosts AUs): audio passes through, capture is written, saved state holds references only | Pass |
