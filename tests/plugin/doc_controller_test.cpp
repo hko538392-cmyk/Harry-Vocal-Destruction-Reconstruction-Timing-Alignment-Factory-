@@ -571,3 +571,61 @@ TEST_CASE("doc_controller_restore_into_one_clone_rerenders_the_takes_sharing_its
         diff = std::max(diff, std::fabs(out[i] - audio->data[0][static_cast<size_t>(vowel.start) + i]));
     CHECK(diff > 0.01f); // plays what it shows
 }
+
+TEST_CASE("doc_controller_restore_that_removes_an_edit_stops_playing_it", "[plugin]")
+{
+    auto audio = phrase(48000.0);
+    const SampleRange vowel{6000, 20000};
+    std::vector<uint8_t> editFree;
+    {
+        ControllerCore core({});
+        core.sourceCreated(descFor("src", *audio));
+        core.modificationCreated("mod", "src", std::nullopt);
+        editFree = core.store();
+    }
+
+    ControllerCore core({});
+    core.sourceCreated(descFor("src", *audio));
+    auto mod = core.modificationCreated("mod", "src", std::nullopt);
+    load(core, "src", audio);
+    core.applyEdit("mod", setNote(vowel, 300.0f));
+    REQUIRE(core.waitForRender(*mod, vowel.start, vowel.end, kWait));
+
+    // The host puts an older, edit-free state back into the live document (undo, paste, import).
+    REQUIRE(core.restore(editFree.data(), editFree.size(), {}).applied);
+    CHECK(core.editSnapshot("mod").noteEdits.empty());
+
+    REQUIRE(core.waitForRender(*mod, vowel.start, vowel.end, kWait));
+    std::vector<float> out(static_cast<size_t>(vowel.end - vowel.start));
+    REQUIRE(core.readOutputMono("mod", vowel.start, static_cast<int>(out.size()), out.data()));
+    float diff = 0.0f;
+    for (size_t i = 0; i < out.size(); ++i)
+        diff = std::max(diff, std::fabs(out[i] - audio->data[0][static_cast<size_t>(vowel.start) + i]));
+    CHECK(diff < 1e-3f); // plays what it shows: the unedited take
+}
+
+namespace
+{
+struct FailingReader : plugin::SourceReader
+{
+    bool read(int64_t, int64_t, float* const*, int) override { return false; }
+};
+} // namespace
+
+TEST_CASE("doc_controller_failed_analysis_is_a_failed_bounce_wait_only_for_an_edited_take", "[plugin]")
+{
+    auto audio = phrase(48000.0);
+    ControllerCore core({});
+    core.sourceCreated(descFor("src", *audio));
+    auto edited = core.modificationCreated("edited", "src", std::nullopt);
+    auto plain = core.modificationCreated("plain", "src", std::nullopt);
+    core.applyEdit("edited", setNote({6000, 20000}, 300.0f));
+    core.sampleAccessChanged("src", true, std::make_shared<FailingReader>());
+    REQUIRE(core.waitForAnalysisIdle(kWait));
+    REQUIRE(core.sourceStatus("src").state == AnalysisState::Failed);
+
+    // The edit can never be rendered: the bounce passes the take through unedited and must say so.
+    CHECK_FALSE(core.waitForRender(*edited, 6000, 20000, std::chrono::milliseconds(0)));
+    // Without edits the unprocessed audio is exactly right.
+    CHECK(core.waitForRender(*plain, 6000, 20000, std::chrono::milliseconds(0)));
+}

@@ -10,6 +10,7 @@
 
 #include <ui/Inspector.h>
 #include <ui/NoteBlob.h>
+#include <ui/PianoRoll.h>
 #include <ui/Theme.h>
 #include <ui/Workspace.h>
 
@@ -978,4 +979,47 @@ TEST_CASE("logic_backend_with_vocal_sync_is_honest_and_its_controls_are_real", "
     CHECK(ws.tracks()[0]->snap.syncBadge == SyncBadge::Lead);
     be.useAutoLead();
     REQUIRE(pumpUntil([&] { pump(); return !be.syncView().leadIsManual; }, 20000));
+}
+
+TEST_CASE("pianoroll_drag_edits_the_grabbed_note_even_if_the_focus_moves_before_mouse_up", "[workspace]")
+{
+    Juce j;
+    FakeBackend be;
+    be.set({FakeBackend::track("a", 6, true), FakeBackend::track("b", 6, true, 1)});
+    Workspace ws;
+    ws.setBackend(&be);
+    ws.setSize(1200, 700);
+    REQUIRE(pumpUntil([&] { return settled(ws); }));
+    ws.focusTrack("a");
+    PianoRoll roll(ws);
+    roll.setSize(1200, 600);
+    roll.refit();
+
+    // find a note blob of the focused track
+    juce::Point<float> hit{-1.0f, -1.0f};
+    for (float y = 0.0f; y < 600.0f && hit.x < 0.0f; y += 4.0f)
+        for (float x = Workspace::kGutter + 1.0f; x < 1200.0f; x += 4.0f)
+            if (roll.noteAt({x, y}) >= 0)
+            {
+                hit = {x, y};
+                break;
+            }
+    REQUIRE(hit.x >= 0.0f);
+
+    const auto source = juce::Desktop::getInstance().getMainMouseSource();
+    const auto event = [&](juce::Point<float> p, juce::Point<float> down, bool dragged) {
+        return juce::MouseEvent(source, p, juce::ModifierKeys(), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &roll, &roll,
+                                juce::Time::getCurrentTime(), down, juce::Time::getCurrentTime(), 1, dragged);
+    };
+    roll.mouseDown(event(hit, hit, false));
+    const juce::Point<float> up{hit.x, hit.y - 40.0f};
+    roll.mouseDrag(event(up, hit, true));
+    ws.focusTrack("b"); // the focused track changes while the button is down
+    roll.mouseUp(event(up, hit, true));
+
+    int editsOnA = 0, editsOnB = 0;
+    for (const auto& t : be.tracks())
+        (t.id == "a" ? editsOnA : editsOnB) += static_cast<int>(t.noteEdits.size());
+    CHECK(editsOnA == 1); // the note that was grabbed
+    CHECK(editsOnB == 0); // never another track's note at the same index
 }

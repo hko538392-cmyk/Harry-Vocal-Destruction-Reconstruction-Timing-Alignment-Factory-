@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace hvda::plugin
@@ -919,6 +920,13 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
         IdRemaps remaps;
         remaps.modification = [&](const std::string& id) { return modMap(id).value_or(id); };
         remaps.source = [&](const std::string& id) { return srcMap(id).value_or(id); };
+        // The edits being replaced were rendered into the cache: their ranges must be re-rendered too, or a
+        // restore that removes an edit keeps playing it.
+        std::vector<std::tuple<std::string, int64_t, int64_t>> replaced;
+        for (const auto& m : st.modifications)
+            if (auto live = modMap(m.modPersistentId); live && model_.contains(*live))
+                for (const EditOp& op : model_.editsFor(*live).ops())
+                    replaced.emplace_back(*live, op.range.start, op.range.end);
         model_.restore(st, remaps, [&](const std::string& archivedId) { return modMap(archivedId).has_value(); });
         model_.advanceRevisionTo(st.revision); // never below the blob's: a later store must not look older
         for (const auto& m : st.modifications)
@@ -942,6 +950,8 @@ RestoreReport ControllerCore::restore(const uint8_t* data, size_t size, const Re
                 recoveryReasons_ |= kRecoveryHashMismatch;
             }
         }
+        for (const auto& [id, ra, rb] : replaced)
+            refreshGroupLocked(id, ra, rb, false);
         for (const auto& id : restoredMods)
             refreshGroupLocked(id, 0, 0, true); // takes sharing the edits change with it, restored or not
         rep.applied = true;
@@ -1361,6 +1371,7 @@ std::vector<uint8_t> ControllerCore::sessionBlob() const
 bool ControllerCore::waitForRender(const ModHandle& mod, int64_t s, int64_t e, std::chrono::milliseconds timeout)
 {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
+    bool analysisFailed = false;
     {
         std::unique_lock<std::mutex> lk(mu_);
         const auto ready = [&] {
@@ -1369,7 +1380,12 @@ bool ControllerCore::waitForRender(const ModHandle& mod, int64_t s, int64_t e, s
                 return true;
             const Source& src = *it->second;
             if (src.state == AnalysisState::Failed)
+            {
+                // Nothing will ever be rendered. A take with edits then bounces unedited: that is a failure,
+                // not a ready block. Without edits the unprocessed audio is exactly right.
+                analysisFailed = model_.contains(mod.id()) && !model_.editsFor(mod.id()).ops().empty();
                 return true;
+            }
             if (!src.audio) // nothing will arrive without sample access
                 return !src.hasReader && !src.running && !src.queued;
             const bool hasEdits = model_.contains(mod.id()) && !model_.editsFor(mod.id()).ops().empty();
@@ -1378,6 +1394,8 @@ bool ControllerCore::waitForRender(const ModHandle& mod, int64_t s, int64_t e, s
         if (!stateCv_.wait_until(lk, deadline, ready))
             return false;
     }
+    if (analysisFailed)
+        return false;
     auto g = mod.acquire(); // pins the render state across the wait
     if (!g || !g->scheduler)
         return true;
