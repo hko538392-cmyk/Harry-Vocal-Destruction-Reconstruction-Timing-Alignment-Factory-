@@ -13,13 +13,14 @@ Work in a normal folder such as `~/Developer`. Do not build inside iCloud Drive.
 
 ```sh
 scripts/build.sh      # Release, universal arm64+x86_64, builds the plugins, runs ctest
-scripts/ci.sh         # all CI configs locally: Release, ASan+UBSan, TSan (slow)
+scripts/ci.sh         # the three CI configs locally: Release, ASan+UBSan, TSan (slow)
 scripts/validate.sh   # pluginval, auval, out-of-process AU host test; installs the AUs (run build.sh first)
 ```
 
 Toolchain: Apple Command Line Tools (no full Xcode), CMake 3.22 or newer, Unix Makefiles (or Ninja if installed).
 
-Options: `HVDA_BUILD_PLUGIN` (ON), `HVDA_BUILD_SPIKE` (OFF), `HVDA_SANITIZE=none|asan|tsan`
+Options: `HVDA_BUILD_PLUGIN` (ON), `HVDA_BUILD_LIVE` (OFF: also build the HVDA Live placeholder; set it for both
+`build.sh` and `validate.sh`), `HVDA_BUILD_SPIKE` (OFF), `HVDA_SANITIZE=none|asan|tsan`
 (sanitizers need a single architecture: `-DCMAKE_OSX_ARCHITECTURES=$(uname -m)`).
 
 Offline builds: set `HVDA_CATCH2_SOURCE_DIR` to an existing Catch2 checkout.
@@ -35,7 +36,7 @@ Some tests skip themselves because they need real voice recordings that are not 
 | `plugin/editor/ui/` | The shared editor window (JUCE GUI) |
 | `plugin/logic/` | HVDA Editor for Logic (non-ARA shell) |
 | `plugin/editor/`, `plugin/ara_compat/` | HVDA Editor (ARA) |
-| `plugin/live/` | HVDA Live (placeholder) |
+| `plugin/live/` | HVDA Live (placeholder; only built with `HVDA_BUILD_LIVE=ON`) |
 | `tests/` | Catch2 tests; `tests/support` builds synthetic voices, so no audio files are needed |
 | `tools/` | Test hosts and helpers (`auhost`, spikes) |
 | `docs/` | Documentation, design notes, research |
@@ -48,11 +49,12 @@ Some tests skip themselves because they need real voice recordings that are not 
   for the aligned-layer overlay.
 - **Tests first** for new behaviour, and run the sanitizer builds before claiming it works.
 - **Verify in a real host.** Passing unit tests is not the same as working in Logic.
-- **No GPL code** in the build. The project is AGPL-3.0-or-later (see `LICENSE`); only add permissive dependencies (MIT, BSD, Apache 2.0) and keep their licence files.
+- **No GPL code** in the build. The project is under the PolyForm Noncommercial License 1.0.0 (see `LICENSE`); only add permissive dependencies (MIT, BSD, Apache 2.0) and keep their licence files. List each one in `NOTICE`.
 
 ## Dependencies
 
-All built from source; permissive licences except JUCE, which HVDA uses under AGPLv3 (it is AGPLv3 or commercial).
+All built from source; permissive licences except JUCE (dual-licensed AGPLv3 or commercial; see `NOTICE`) and
+pluginval (GPLv3, a test tool that is run, not linked into the plugins).
 
 | Dependency | How | Pin |
 |---|---|---|
@@ -65,6 +67,13 @@ All built from source; permissive licences except JUCE, which HVDA uses under AG
 | Catch2 | CMake FetchContent | `v3.7.1` |
 
 signalsmith-stretch 1.4.0 depends on `signalsmith-linear`, not the older `signalsmith-dsp`, so the former is vendored.
+
+## Continuous integration
+
+`scripts/ci.sh` is the check: it runs the Release, ASan+UBSan and TSan configurations on your own Mac and must end
+with `=== all CI configs passed ===`. `.github/workflows/ci.yml` describes the same three configurations for
+GitHub Actions, but GitHub's hosted macOS runners are not available to this account, so that workflow does not
+give a result. Do not read a missing or failing GitHub check as a verdict; run `scripts/ci.sh`.
 
 ## Notes on tooling without full Xcode
 

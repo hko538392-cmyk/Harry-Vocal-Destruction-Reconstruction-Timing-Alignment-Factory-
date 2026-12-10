@@ -3,8 +3,8 @@
 There are no pre-built downloads yet, so you build the plugins on your own Mac. This takes about half an hour the
 first time, most of it waiting. You need an internet connection for the first build.
 
-Because you build the plugins yourself, macOS does not block them. (Downloaded builds will need signing and
-notarising first; that is not done yet.)
+Because you build the plugins yourself, macOS does not block them. If you instead copy a built plugin from
+another Mac, macOS may quarantine it; clear that with `xattr -dr com.apple.quarantine "<path to the plugin>"`.
 
 ## 1. Tools (once)
 
@@ -42,7 +42,7 @@ cd HVDA
 bash scripts/build.sh
 ```
 
-This builds all three plugins for Apple Silicon and Intel and runs the tests. Leave it running until it finishes
+This builds both plugins (HVDA Editor for Logic and HVDA Editor) for Apple Silicon and Intel and runs the tests. Leave it running until it finishes
 with no errors. The Mac will get warm.
 
 ## 4. Install
@@ -68,8 +68,8 @@ text of that line.
    **Harry Vocal Destruction Agency**, then **HVDA Editor for Logic**.
 3. Press play. The plugin starts by itself. Follow the [tutorial](TUTORIAL.md).
 
-Use **HVDA Editor for Logic** in Logic. **HVDA Editor** is the ARA version for hosts that support ARA, and
-**HVDA Live** is a placeholder that does nothing yet.
+Use **HVDA Editor for Logic** in Logic. **HVDA Editor** is the ARA version for hosts that support ARA.
+**HVDA Live** is a placeholder in the source tree and is not built or installed by default.
 
 ## Uninstall
 

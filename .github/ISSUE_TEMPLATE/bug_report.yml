@@ -14,7 +14,6 @@ body:
       options:
         - HVDA Editor for Logic
         - HVDA Editor (ARA)
-        - HVDA Live
     validations:
       required: true
   - type: dropdown

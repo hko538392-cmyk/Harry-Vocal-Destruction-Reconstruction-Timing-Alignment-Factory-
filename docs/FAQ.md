@@ -15,8 +15,9 @@ play the tracks once there to capture them again.
 
 Nothing is uploaded. The plugin's own code does not open network connections.
 
-Captures are uncompressed. As a rough guide, one minute of a mono track at 48 kHz is about 11 MB, and stereo is
-double. You can delete old folders in `~/Music/HVDA/Captures/` when you no longer need those projects.
+Captures are uncompressed 32-bit float WAV. One minute of a stereo track at 48 kHz is about 23 MB (22 MiB), and
+mono is half that. You can delete old folders in `~/Music/HVDA/Captures/` when you no longer need those projects:
+quit Logic first, and play each track once to capture it again. See "Disk use" in the README.
 
 ## Does it add latency?
 
@@ -46,8 +47,9 @@ tab says so in a sentence.
 ## "Could not align: ..."
 
 The sentence says why. Common causes: the two tracks are not the same musical part, the lead's capture could not be
-read yet (it retries by itself), or the tracks overlap too little. Nothing in your recording is changed when
-alignment fails.
+read yet (it retries by itself), or the tracks overlap too little. If it says "the two tracks barely sound at the
+same time", only a small part of the other track's singing lines up with the lead's: play both tracks through the
+whole song, or check that they are the same part. Nothing in your recording is changed when alignment fails.
 
 ## "Captured at 44100 Hz: set the project to that rate to hear the edits"
 
