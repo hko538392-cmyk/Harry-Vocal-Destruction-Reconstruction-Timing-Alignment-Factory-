@@ -661,6 +661,7 @@ void ControllerCore::refreshModLocked(const std::string& modId, int64_t a, int64
 
 void ControllerCore::refreshGroupLocked(const std::string& modId, int64_t a, int64_t b, bool whole)
 {
+    editGen_.fetch_add(1);
     const std::string group = model_.sharedGroupId(modId);
     for (auto& m : mods_)
         if (model_.contains(m.first) && model_.sharedGroupId(m.first) == group)

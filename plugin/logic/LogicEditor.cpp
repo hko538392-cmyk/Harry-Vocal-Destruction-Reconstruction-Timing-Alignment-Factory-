@@ -10,7 +10,17 @@ namespace hvda::plugin
 {
 HvdaLogicEditor::HvdaLogicEditor(HvdaLogicProcessor& p) : juce::AudioProcessorEditor(&p), proc_(p)
 {
-    backend_ = std::make_unique<hvda::ui::CaptureBackend>(p.engine(), p.trackName());
+    hvda::ui::CaptureBackend::SyncHooks hooks;
+    hooks.set = [this](hvda::ui::SyncControl c, double v) {
+        switch (c)
+        {
+        case hvda::ui::SyncControl::Align: proc_.setAlignEnabled(v >= 0.5); break;
+        case hvda::ui::SyncControl::Tightness: proc_.setTightness(v); break;
+        case hvda::ui::SyncControl::Feel: proc_.setFeel(v); break;
+        }
+    };
+    hooks.gesture = [this](hvda::ui::SyncControl c, bool begin) { proc_.syncGesture(static_cast<int>(c), begin); };
+    backend_ = std::make_unique<hvda::ui::CaptureBackend>(p.engine(), p.trackName(), &p.sync(), std::move(hooks));
     workspace_ = std::make_unique<hvda::ui::Workspace>();
     addAndMakeVisible(*workspace_);
     workspace_->setBackend(backend_.get());

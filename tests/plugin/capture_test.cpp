@@ -326,6 +326,172 @@ TEST_CASE("peer_registry_active_audio_thread_no_alloc_no_lock: process() with li
     CHECK(a.snapshot().total() == 2);
 }
 
+TEST_CASE("aligned_layer_overlay_audio_thread: plays the layer with no allocation, lock or wait; stale layers never play", "[capture][vocalsync]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    auto cfg = testConfig(dir.path);
+    CaptureEngine e(cfg);
+    e.prepare(kSr, 256, 1);
+    play(e, tl, 0, static_cast<int64_t>(tl.frames()), 256);
+    REQUIRE(e.waitUntilSettled(kWait));
+    const auto notes = e.core().notesFor(CaptureEngine::kModId);
+    REQUIRE_FALSE(notes.empty());
+    REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(notes[0].range, 150.0f)) != 0);
+    REQUIRE(e.core().waitForRender(*e.handle(), 0, static_cast<int64_t>(tl.frames()), kWait));
+
+    const AlignSource src = e.alignSource();
+    REQUIRE(src.analysis);
+    REQUIRE_FALSE(src.spans.empty());
+    // a layer of constant 0.25 over [0.6 s, 1.2 s)
+    const int64_t a = sec(0.6), b = sec(1.2);
+    const auto makeLayer = [&](uint64_t gen) {
+        auto L = std::make_shared<AlignedLayer>();
+        L->sourceKey = src.analysis->audio;
+        L->editGeneration = gen;
+        AlignedLayer::Piece pc;
+        pc.start = a;
+        pc.end = b;
+        pc.data.assign(1, std::vector<float>(static_cast<size_t>(b - a), 0.25f));
+        L->pieces.push_back(std::move(pc));
+        return L;
+    };
+    std::vector<float> buf(256, 0.0f);
+    float* io[1] = {buf.data()};
+    const auto runThrough = [&](std::vector<float>* mid) {
+        for (int64_t p = 0; p < static_cast<int64_t>(tl.frames()); p += 256)
+        {
+            for (int i = 0; i < 256; ++i)
+                buf[static_cast<size_t>(i)] = inputAt(tl, 0, p + i);
+            e.process(io, 1, 256, CaptureTransport{true, true, p}, true);
+            if (mid != nullptr && p >= sec(0.8) && p < sec(0.8) + 256)
+                mid->assign(buf.begin(), buf.end());
+        }
+        for (int i = 0; i < 256; ++i)
+            buf[static_cast<size_t>(i)] = 0.0f;
+        e.process(io, 1, 256, CaptureTransport{false, true, 0}, true);
+    };
+
+    std::vector<float> without;
+    runThrough(&without);
+    REQUIRE(without.size() == 256);
+    CHECK(std::fabs(without[100] - 0.25f) > 1.0e-3f);
+
+    e.publishAlignedLayer(makeLayer(e.core().editGeneration()));
+    runThrough(nullptr); // warm up
+    const long locksBefore = e.rtLockAttempts();
+    g_allocCount = 0;
+    std::vector<float> with;
+    with.reserve(256); // the test's own copy must not count
+    g_countAllocs = true;
+    runThrough(&with);
+    g_countAllocs = false;
+    CHECK(g_allocCount.load() == 0);
+    CHECK(e.rtLockAttempts() == locksBefore);
+    REQUIRE(with.size() == 256);
+    CHECK(std::fabs(with[100] - 0.25f) < 1.0e-6f); // inside the piece the layer plays
+
+    // a layer built for older edits, or for other samples, never plays
+    e.publishAlignedLayer(makeLayer(e.core().editGeneration() - 1));
+    std::vector<float> stale;
+    runThrough(&stale);
+    CHECK(std::fabs(stale[100] - without[100]) < 1.0e-6f);
+    auto other = makeLayer(e.core().editGeneration());
+    auto copy = std::make_shared<AlignedLayer>(*other);
+    copy->sourceKey = std::make_shared<AudioBuffer>(*src.analysis->audio);
+    e.publishAlignedLayer(copy);
+    std::vector<float> foreign;
+    runThrough(&foreign);
+    CHECK(std::fabs(foreign[100] - without[100]) < 1.0e-6f);
+    // withdrawn: back to the ordinary render
+    e.publishAlignedLayer(nullptr);
+    std::vector<float> gone;
+    runThrough(&gone);
+    CHECK(std::fabs(gone[100] - without[100]) < 1.0e-6f);
+    // an edit invalidates a published layer immediately
+    e.publishAlignedLayer(makeLayer(e.core().editGeneration()));
+    REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(notes[0].range, 120.0f)) != 0);
+    std::vector<float> edited;
+    runThrough(&edited);
+    CHECK(std::fabs(edited[100] - 0.25f) > 1.0e-3f);
+}
+
+TEST_CASE("aligned_layer_overlay_declick: publishing, withdrawing or locating into a layer never steps the output", "[capture][vocalsync]")
+{
+    TempDir dir;
+    const AudioBuffer tl = timelineTrack(1);
+    auto cfg = testConfig(dir.path);
+    CaptureEngine e(cfg);
+    e.prepare(kSr, 256, 1);
+    play(e, tl, 0, static_cast<int64_t>(tl.frames()), 256);
+    REQUIRE(e.waitUntilSettled(kWait));
+    const auto notes = e.core().notesFor(CaptureEngine::kModId);
+    REQUIRE_FALSE(notes.empty());
+    REQUIRE(e.core().applyEdit(CaptureEngine::kModId, setNote(notes[0].range, 150.0f)) != 0);
+    REQUIRE(e.core().waitForRender(*e.handle(), 0, static_cast<int64_t>(tl.frames()), kWait));
+    const AlignSource src = e.alignSource();
+    REQUIRE(src.analysis);
+    const int64_t a = sec(0.4), b = sec(1.6);
+    const auto makeLayer = [&] {
+        auto L = std::make_shared<AlignedLayer>();
+        L->sourceKey = src.analysis->audio;
+        L->editGeneration = e.core().editGeneration();
+        AlignedLayer::Piece pc;
+        pc.start = a;
+        pc.end = b;
+        pc.data.assign(1, std::vector<float>(static_cast<size_t>(b - a), 0.25f)); // far from the render: a step would be obvious
+        L->pieces.push_back(std::move(pc));
+        return L;
+    };
+    // blocks [from, to) through the engine; `hook(p)` runs before the block starting at p. Returns the output.
+    const auto run = [&](int64_t from, int64_t to, const std::function<void(int64_t)>& hook) {
+        std::vector<float> out;
+        std::vector<float> buf(256, 0.0f);
+        float* io[1] = {buf.data()};
+        for (int64_t p = from; p < to; p += 256)
+        {
+            if (hook)
+                hook(p);
+            for (int i = 0; i < 256; ++i)
+                buf[static_cast<size_t>(i)] = inputAt(tl, 0, p + i);
+            e.process(io, 1, 256, CaptureTransport{true, true, p}, true);
+            out.insert(out.end(), buf.begin(), buf.end());
+        }
+        for (int i = 0; i < 256; ++i)
+            buf[static_cast<size_t>(i)] = 0.0f;
+        e.process(io, 1, 256, CaptureTransport{false, true, 0}, true);
+        return out;
+    };
+    const auto maxStep = [](const std::vector<float>& v, size_t from, size_t to) {
+        float m = 0.0f;
+        for (size_t i = std::max<size_t>(from, 1); i < std::min(to, v.size()); ++i)
+            m = std::max(m, std::fabs(v[i] - v[i - 1]));
+        return m;
+    };
+    const int64_t mid = sec(0.8);
+    const std::vector<float> plain = run(0, sec(1.2), nullptr);
+    const float natural = maxStep(plain, 0, plain.size());
+
+    // published while the transport rolls through the piece
+    const std::vector<float> pub = run(0, sec(1.2), [&](int64_t p) {
+        if (p >= mid && p < mid + 256)
+            e.publishAlignedLayer(makeLayer());
+    });
+    CHECK(maxStep(pub, static_cast<size_t>(mid) - 8, static_cast<size_t>(mid) + 600) <= natural + 0.02f);
+
+    // withdrawn while the transport rolls through the piece
+    const std::vector<float> wd = run(0, sec(1.2), [&](int64_t p) {
+        if (p >= mid && p < mid + 256)
+            e.publishAlignedLayer(nullptr);
+    });
+    CHECK(maxStep(wd, static_cast<size_t>(mid) - 8, static_cast<size_t>(mid) + 600) <= natural + 0.02f);
+
+    // a locate into the piece: the block after the first one switches from the plain render to the layer
+    e.publishAlignedLayer(makeLayer());
+    const std::vector<float> loc = run(mid, mid + 8 * 256, nullptr);
+    CHECK(maxStep(loc, 1, loc.size()) <= natural + 0.02f);
+}
+
 TEST_CASE("capture_audio_thread_no_alloc_no_lock: process() never allocates, locks or waits", "[capture]")
 {
     TempDir dir;

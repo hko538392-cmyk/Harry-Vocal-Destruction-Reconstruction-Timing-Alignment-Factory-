@@ -4,6 +4,7 @@
 
 #include <hvda/plugin/CaptureEngine.h>
 #include <hvda/plugin/PeerRegistry.h>
+#include <hvda/plugin/VocalSync.h>
 
 #include <memory>
 
@@ -58,14 +59,32 @@ public:
     juce::String trackName() const;
 
     CaptureEngine& engine() noexcept { return *engine_; }
+    /// Auto-lead and alignment to the lead (design: docs/superpowers/specs/2026-12-09-auto-lead-design.md).
+    VocalSync& sync() noexcept { return *sync_; }
+
+    /// The three host-automatable controls. The editor moves them through these so the host records the
+    /// change; the 20 Hz timer hands the values to VocalSync. Message thread.
+    void setTightness(double v);
+    void setFeel(double v);
+    void setAlignEnabled(bool on);
+    /// Brackets a drag as one host automation gesture. which: 0 Align, 1 Tightness, 2 Feel.
+    void syncGesture(int which, bool begin);
     /// Peer discovery probe: "Peers: 2 (same process 2, other process 0): Lead Vox [45.2 s], Dbl L [44.9 s]".
     juce::String peerSummary() const;
 
 private:
     void timerCallback() override;
+    /// Parameters -> VocalSync settings when a parameter moved (host automation or the editor).
+    void applyParameters();
+    /// VocalSync settings -> parameters (after a state load), without the timer treating it as a change.
+    void publishSettingsToParameters(const SyncSettings& s);
 
     std::unique_ptr<CaptureEngine> engine_;
     std::unique_ptr<PeerRegistry> peers_; // message thread only: never touched by processBlock
+    std::unique_ptr<VocalSync> sync_;     // after peers_ and engine_ (it uses both); destroyed before them
+    juce::AudioParameterFloat* tightness_ = nullptr; // owned by the processor's parameter tree
+    juce::AudioParameterFloat* feel_ = nullptr;
+    juce::AudioParameterBool* align_ = nullptr;
     juce::CriticalSection trackNameLock_;
     juce::String trackName_;
 

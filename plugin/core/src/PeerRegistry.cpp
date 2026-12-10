@@ -508,6 +508,26 @@ void PeerRegistry::setCapture(double sampleRate, std::vector<std::pair<int64_t, 
     self_.capturePath = capturePath;
 }
 
+void PeerRegistry::setSync(const SyncPublish& p)
+{
+    std::lock_guard<std::mutex> lk(selfMu_);
+    const bool same = self_.trackKey == p.trackKey && self_.origin == p.origin && self_.hasStats == p.hasStats && self_.believedLead == p.believedLead
+        && self_.choice.manual == p.choice.manual && self_.choice.key == p.choice.key && self_.choice.at == p.choice.at
+        && self_.alignState == p.alignState && self_.alignDetail == p.alignDetail
+        && self_.stats.coverage == p.stats.coverage && self_.stats.seconds == p.stats.seconds && self_.stats.levelDb == p.stats.levelDb
+        && self_.stats.steadiness == p.stats.steadiness && self_.stats.dryness == p.stats.dryness && self_.stats.clipped == p.stats.clipped;
+    if (!same)
+        identityDirty_ = true;
+    self_.trackKey = p.trackKey;
+    self_.origin = p.origin;
+    self_.hasStats = p.hasStats;
+    self_.stats = p.stats;
+    self_.believedLead = p.believedLead;
+    self_.choice = p.choice;
+    self_.alignState = p.alignState;
+    self_.alignDetail = p.alignDetail;
+}
+
 PeerRecord PeerRegistry::selfCopy() const
 {
     std::lock_guard<std::mutex> lk(selfMu_);
@@ -582,7 +602,26 @@ std::string PeerRegistry::encode(const PeerRecord& rec)
     o += "],\"capturePath\":";
     jstr(o, r.capturePath);
     o += ",\"heartbeat\":" + num(r.heartbeat, 3);
-    o += "}\n";
+    o += ",\"schema\":" + num(static_cast<double>(r.schema));
+    o += ",\"trackKey\":";
+    jstr(o, r.trackKey);
+    o += ",\"origin\":" + num(static_cast<double>(r.origin));
+    if (r.hasStats)
+    {
+        o += ",\"stats\":{\"coverage\":" + num(r.stats.coverage, 4) + ",\"steadiness\":" + num(r.stats.steadiness, 4)
+            + ",\"levelDb\":" + num(r.stats.levelDb, 2) + ",\"dryness\":" + num(r.stats.dryness, 4)
+            + ",\"seconds\":" + num(r.stats.seconds, 3) + ",\"clipped\":" + num(r.stats.clipped, 5) + "}";
+    }
+    o += ",\"believedLead\":";
+    jstr(o, r.believedLead);
+    o += ",\"choice\":{\"manual\":" + std::string(r.choice.manual ? "true" : "false") + ",\"key\":";
+    jstr(o, r.choice.key);
+    o += ",\"at\":" + num(r.choice.at, 3) + "}";
+    o += ",\"align\":{\"state\":";
+    jstr(o, r.alignState);
+    o += ",\"detail\":";
+    jstr(o, r.alignDetail);
+    o += "}}\n";
     return o;
 }
 
@@ -633,6 +672,79 @@ bool PeerRegistry::decode(const std::string& text, PeerRecord& out)
             if (p.t != JV::Arr || p.a.size() != 2 || p.a[0].t != JV::Num || p.a[1].t != JV::Num || p.a[0].n < 0.0 || p.a[1].n <= p.a[0].n)
                 return false;
             r.ranges.emplace_back(static_cast<int64_t>(p.a[0].n), static_cast<int64_t>(p.a[1].n));
+        }
+    }
+    // ---- vocal sync fields (schema 2). A schema this reader does not know keeps only the base fields. ----
+    int schema = 1;
+    if (const JV* v = root.find("schema"))
+    {
+        if (v->t != JV::Num || v->n < 1.0 || v->n > 1000.0)
+            return false;
+        schema = static_cast<int>(v->n);
+    }
+    r.schema = schema;
+    if (schema == 2)
+    {
+        const auto finite = [](double x) { return x == x && x > -1.0e15 && x < 1.0e15; };
+        const auto str = [&](const JV& o, const char* k, std::string& dst, size_t cap) {
+            const JV* v = o.find(k);
+            if (v == nullptr)
+                return true;
+            if (v->t != JV::Str)
+                return false;
+            dst = v->s.substr(0, cap);
+            return true;
+        };
+        if (!str(root, "trackKey", r.trackKey, 64) || !str(root, "believedLead", r.believedLead, 64))
+            return false;
+        if (const JV* v = root.find("origin"))
+        {
+            if (v->t != JV::Num || !finite(v->n) || v->n < 0.0)
+                return false;
+            r.origin = static_cast<int64_t>(v->n);
+        }
+        if (const JV* st = root.find("stats"))
+        {
+            if (st->t != JV::Obj)
+                return false;
+            const auto num1 = [&](const char* k, double& dst, double lo, double hi) {
+                const JV* v = st->find(k);
+                if (v == nullptr)
+                    return true;
+                if (v->t != JV::Num || !finite(v->n))
+                    return false;
+                dst = std::clamp(v->n, lo, hi);
+                return true;
+            };
+            if (!num1("coverage", r.stats.coverage, 0, 1) || !num1("steadiness", r.stats.steadiness, 0, 1)
+                || !num1("levelDb", r.stats.levelDb, -120, 20) || !num1("dryness", r.stats.dryness, 0, 1)
+                || !num1("seconds", r.stats.seconds, 0, 1.0e7) || !num1("clipped", r.stats.clipped, 0, 1))
+                return false;
+            r.hasStats = true;
+        }
+        if (const JV* ch = root.find("choice"))
+        {
+            if (ch->t != JV::Obj)
+                return false;
+            if (const JV* v = ch->find("manual"))
+            {
+                if (v->t != JV::Bool)
+                    return false;
+                r.choice.manual = v->b;
+            }
+            if (!str(*ch, "key", r.choice.key, 64))
+                return false;
+            if (const JV* v = ch->find("at"))
+            {
+                if (v->t != JV::Num || !finite(v->n))
+                    return false;
+                r.choice.at = std::max(0.0, v->n);
+            }
+        }
+        if (const JV* al = root.find("align"))
+        {
+            if (al->t != JV::Obj || !str(*al, "state", r.alignState, 32) || !str(*al, "detail", r.alignDetail, 512))
+                return false;
         }
     }
     out = std::move(r);

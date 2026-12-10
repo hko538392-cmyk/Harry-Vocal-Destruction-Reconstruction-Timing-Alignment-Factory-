@@ -89,8 +89,27 @@ juce::String captureStatusLine(const plugin::CaptureStatus& st, const juce::Stri
     return parts.joinIntoString("  |  ");
 }
 
-CaptureBackend::CaptureBackend(plugin::CaptureEngine& engine, const juce::String& trackName)
-    : engine_(engine), name_(trackName.isEmpty() ? juce::String(kUnnamedTrack) : trackName), mix_(engine.core())
+namespace
+{
+SyncBadge syncBadgeOf(plugin::SyncState s)
+{
+    using S = plugin::SyncState;
+    switch (s)
+    {
+    case S::IsLead: return SyncBadge::Lead;
+    case S::Waiting:
+    case S::Running: return SyncBadge::Aligning;
+    case S::Aligned: return SyncBadge::Aligned;
+    case S::InTime: return SyncBadge::InTime;
+    case S::Failed: return SyncBadge::Failed;
+    default: return SyncBadge::None;
+    }
+}
+} // namespace
+
+CaptureBackend::CaptureBackend(plugin::CaptureEngine& engine, const juce::String& trackName, plugin::VocalSync* sync, SyncHooks hooks)
+    : engine_(engine), name_(trackName.isEmpty() ? juce::String(kUnnamedTrack) : trackName), sync_(sync), hooks_(std::move(hooks)),
+      mix_(engine.core())
 {
 }
 
@@ -138,10 +157,49 @@ std::vector<TrackSnapshot> CaptureBackend::tracks()
         t.outputPending = core.renderPending(t.id);
         t.muted = core.trackMuted(t.id);
         t.soloed = core.trackSoloed(t.id);
+        if (sync_ != nullptr)
+            t.syncBadge = syncBadgeOf(sync_->status().state);
         out.push_back(std::move(t));
     }
     mix_.setScope(out.empty() ? std::vector<std::string>{} : std::vector<std::string>{CaptureEngine::kModId});
     return out;
+}
+
+SyncView CaptureBackend::syncView()
+{
+    SyncView v;
+    if (sync_ == nullptr)
+        return v;
+    const plugin::SyncSettings set = sync_->settings();
+    const plugin::SyncStatus st = sync_->status();
+    v.enabled = set.enabled;
+    v.tightness = set.tightness;
+    v.feel = set.feel;
+    v.isLead = st.state == plugin::SyncState::IsLead;
+    v.leadIsManual = st.leadIsManual;
+    v.canMakeLead = engine_.status().captured;
+    v.failed = st.state == plugin::SyncState::Failed;
+    v.badge = syncBadgeOf(st.state);
+    v.leadName = juce::String(st.leadName);
+    v.otherPeers = st.otherPeers;
+    v.line = juce::String(st.line());
+    return v;
+}
+
+void CaptureBackend::setSyncValue(SyncControl c, double value)
+{
+    if (sync_ == nullptr)
+        return;
+    plugin::SyncSettings s = sync_->settings();
+    switch (c)
+    {
+    case SyncControl::Align: s.enabled = value >= 0.5; break;
+    case SyncControl::Tightness: s.tightness = juce::jlimit(0.0, 1.0, value); break;
+    case SyncControl::Feel: s.feel = juce::jlimit(0.0, 1.0, value); break;
+    }
+    sync_->setSettings(s); // at once; the shell's parameter then carries the same value to the host
+    if (hooks_.set)
+        hooks_.set(c, c == SyncControl::Align ? (s.enabled ? 1.0 : 0.0) : value);
 }
 
 bool CaptureBackend::applyNoteEdit(const TrackId& id, const NoteEdit& e)

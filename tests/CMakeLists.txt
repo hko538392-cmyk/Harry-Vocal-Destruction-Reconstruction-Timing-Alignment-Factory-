@@ -2,7 +2,7 @@ add_library(hvda_test_support STATIC support/Signals.cpp)
 target_include_directories(hvda_test_support PUBLIC support)
 target_link_libraries(hvda_test_support PUBLIC hvda_dsp)
 
-add_executable(hvda_tests smoke_test.cpp io/wav_test.cpp analysis/pitch_track_test.cpp analysis/segments_test.cpp analysis/pitch_marks_test.cpp engine/grain_engine_test.cpp engine/formant_test.cpp engine/humanize_test.cpp corpus/real_voice_test.cpp align/dtw_spike_test.cpp analysis/crude_notes_test.cpp model/edit_test.cpp model/document_model_test.cpp persist/state_codec_test.cpp persist/session_mirror_test.cpp render/render_cache_test.cpp)
+add_executable(hvda_tests smoke_test.cpp align/sync_test.cpp align/lead_test.cpp io/wav_test.cpp analysis/pitch_track_test.cpp analysis/segments_test.cpp analysis/pitch_marks_test.cpp engine/grain_engine_test.cpp engine/formant_test.cpp engine/humanize_test.cpp corpus/real_voice_test.cpp align/dtw_spike_test.cpp analysis/crude_notes_test.cpp model/edit_test.cpp model/document_model_test.cpp persist/state_codec_test.cpp persist/session_mirror_test.cpp render/render_cache_test.cpp)
 target_link_libraries(hvda_tests PRIVATE hvda_test_support Catch2::Catch2WithMain)
 # spike_cli_outputs drives the library behind hvda_spike; only present when HVDA_BUILD_SPIKE=ON (scripts/build.sh).
 if(TARGET hvda_spike_lib)
@@ -28,7 +28,7 @@ endif()
 
 # HVDA Editor for Logic capture engine (non-ARA auto-capture). Its own executable: it replaces global
 # operator new for the audio-thread allocation test.
-add_executable(hvda_capture_tests plugin/capture_test.cpp plugin/peer_test.cpp)
+add_executable(hvda_capture_tests plugin/capture_test.cpp plugin/peer_test.cpp plugin/vocal_sync_test.cpp)
 target_link_libraries(hvda_capture_tests PRIVATE hvda_plugin_core hvda_test_support Catch2::Catch2WithMain)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(hvda_capture_tests PRIVATE -Wall -Wextra -Wpedantic)
