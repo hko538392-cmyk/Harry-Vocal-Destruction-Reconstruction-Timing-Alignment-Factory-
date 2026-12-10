@@ -1,0 +1,83 @@
+name: Bug report
+description: Something does not work, sounds wrong or crashes
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The more of the fields below you fill in, the faster this can be fixed.
+        Please do not attach vocal recordings unless they are yours to share publicly.
+  - type: dropdown
+    id: plugin
+    attributes:
+      label: Which plugin?
+      options:
+        - HVDA Editor for Logic
+        - HVDA Editor (ARA)
+        - HVDA Live
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: Format
+      options: [Audio Unit (AU), VST3]
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host and version
+      description: For example "Logic Pro 11.2"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac type
+      description: For example "macOS 15.1, Apple Silicon"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plugin version or commit
+      description: The version in the plugin list, or the output of `git rev-parse --short HEAD` if you built it
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: Step by step, starting from an empty project if you can.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Session setup
+      description: Sample rate, buffer size, how many tracks had the plugin, mono or stereo
+  - type: textarea
+    id: status
+    attributes:
+      label: What the plugin's status line and Lead tab said
+      description: Copy the exact text, or paste a screenshot.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: |
+        The contents of `~/Music/HVDA/Logs/peers.log` if it exists, and the end of the output of
+        `auval -v aufx Hvlg Hvda` if the plugin does not load.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched the existing issues and the FAQ first
+        - label: I did not attach recordings that I do not have the right to share
