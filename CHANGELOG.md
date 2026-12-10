@@ -7,6 +7,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Nothing has been
 
 ### Added
 
+- **Licence:** HVDA is now AGPL-3.0-or-later (see `LICENSE`), matching JUCE's open-source terms.
 - **Auto-lead and alignment** in HVDA Editor for Logic. Instances on different vocal tracks find each other, pick
   the lead vocal automatically and line the other vocals up to it (timing only).
   - Lead tab in the inspector: lead, Align to lead, Tightness, Feel, Make lead / Use auto lead, and a status
@@ -21,6 +22,15 @@ and versions follow [Semantic Versioning](https://semver.org/). Nothing has been
 
 ### Fixed
 
+- Aligned audio no longer clicks when it switches on or off during playback, after a locate, or when Align is
+  turned off: a short decaying offset bridges the step.
+- A re-recorded lead over the same time range is re-estimated instead of reusing the previous take's alignment.
+- Overlaps longer than 20 minutes now say so plainly instead of failing as a retried "bad range" read error.
+- Another instance's capture is read only from inside the captures folder, and a link named `capture.wav` is
+  never followed.
+- Tightness and Feel sliders keep exactly one host automation gesture around a double-click reset.
+- Where an aligned section starts or ends in the middle of the follower's audio, the shift now fades to nothing
+  at the edge so the crossfade does not mix two copies of the voice that are offset from each other.
 - HVDA Editor (ARA) did not compile: `ui::recoveryNotice` was used without its namespace.
 - The out-of-process AU host test reads the engine state through the new state wrapper.
 
@@ -29,4 +39,4 @@ and versions follow [Semantic Versioning](https://semver.org/). Nothing has been
 - Not yet tested in a real Logic Pro session.
 - Alignment moves timing only; pitch alignment to the lead is not built.
 - HVDA Live is a placeholder that passes audio through.
-- No licence has been chosen; builds are not signed or notarised for distribution.
+- Builds are not signed or notarised for distribution.

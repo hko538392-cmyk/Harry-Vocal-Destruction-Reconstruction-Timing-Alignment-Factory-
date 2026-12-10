@@ -48,11 +48,11 @@ Some tests skip themselves because they need real voice recordings that are not 
   for the aligned-layer overlay.
 - **Tests first** for new behaviour, and run the sanitizer builds before claiming it works.
 - **Verify in a real host.** Passing unit tests is not the same as working in Logic.
-- **No GPL code** in the build, because of the licence choice still to be made.
+- **No GPL code** in the build. The project is AGPL-3.0-or-later (see `LICENSE`); only add permissive dependencies (MIT, BSD, Apache 2.0) and keep their licence files.
 
 ## Dependencies
 
-All built from source; permissive licences except JUCE (AGPLv3 or commercial).
+All built from source; permissive licences except JUCE, which HVDA uses under AGPLv3 (it is AGPLv3 or commercial).
 
 | Dependency | How | Pin |
 |---|---|---|

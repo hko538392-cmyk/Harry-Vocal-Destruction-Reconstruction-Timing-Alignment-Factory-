@@ -24,7 +24,9 @@ HvdaLogicProcessor::HvdaLogicProcessor()
     pc.peersDir = PeerRegistry::defaultPeersDir();
     pc.logFile = PeerRegistry::defaultLogFile();
     peers_ = std::make_unique<PeerRegistry>(std::move(pc));
-    sync_ = std::make_unique<VocalSync>(*engine_, *peers_);
+    VocalSync::Config syncCfg;
+    syncCfg.capturesRoot = CaptureEngine::defaultCapturesRoot();
+    sync_ = std::make_unique<VocalSync>(*engine_, *peers_, std::move(syncCfg));
     const SyncSettings defaults;
     addParameter(align_ = new juce::AudioParameterBool(juce::ParameterID{"align", 1}, "Align to lead", defaults.enabled));
     addParameter(tightness_ = new juce::AudioParameterFloat(juce::ParameterID{"tightness", 1}, "Tightness",
