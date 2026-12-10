@@ -1,0 +1,5 @@
+# Everything is reviewed by the maintainer.
+*                       @hko538392-cmyk
+# Audio-thread and persistence code gets the closest look.
+/plugin/core/           @hko538392-cmyk
+/dsp/                   @hko538392-cmyk
