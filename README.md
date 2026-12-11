@@ -5,6 +5,8 @@
 Vocal editing plugins for macOS, built around one idea: tune and tighten a whole vocal stack (lead, doubles,
 harmonies) in one place, without bouncing files or leaving your DAW.
 
+> **What does it touch on my Mac?** See [docs/TRANSPARENCY.md](docs/TRANSPARENCY.md): files written, no network code, how to verify a build.
+
 > **Status: pre-release (0.1.0).** The plugins build, pass `pluginval` (strictness 5) and `auval`, and the
 > automated tests pass on two Macs. **They have not yet been tested in a real Logic Pro session.** See
 > [Status and what is verified](#status-and-what-is-verified) before using them on paid work.
