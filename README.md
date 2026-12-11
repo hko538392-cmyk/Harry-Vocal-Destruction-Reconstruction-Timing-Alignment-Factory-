@@ -137,5 +137,5 @@ Required Notice: Copyright (c) 2026 HVDA
 
 HVDA builds on third-party software that keeps its own licences: [JUCE](https://juce.com), the ARA SDK,
 signalsmith-stretch, signalsmith-linear, dr_libs, and pluginval for testing. See [NOTICE](NOTICE) for the list.
-JUCE is dual-licensed (AGPLv3 or commercial), so anyone who distributes plugins built from this source must comply
-with JUCE's licence terms or hold a JUCE licence.
+The build uses JUCE 9.0.7. JUCE 9 is dual-licensed (AGPLv3 or the JUCE 9 EULA), so anyone who distributes plugins
+built from this source must comply with JUCE's licence terms or hold a JUCE licence.

@@ -58,7 +58,7 @@ pluginval (GPLv3, a test tool that is run, not linked into the plugins).
 
 | Dependency | How | Pin |
 |---|---|---|
-| JUCE | submodule `JUCE/` | `8.0.17-security` |
+| JUCE | submodule `JUCE/` | `9.0.7` |
 | ARA SDK | submodule `third_party/ARA_SDK` (recursive) | `releases/2.2.0` |
 | pluginval | submodule `third_party/pluginval` (source) | `v1.0.4` |
 | dr_wav | vendored `third_party/dr_libs` | dr_libs `dfbebc3` |

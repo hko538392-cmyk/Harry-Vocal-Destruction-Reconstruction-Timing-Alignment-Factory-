@@ -228,7 +228,7 @@ public:
     bool undo(const std::string& modId);
     bool redo(const std::string& modId);
     /// ARA isAudioModificationPreservingAudioSourceSignal: true while the modification has no edits.
-    /// Not reachable through JUCE 8.0.17: ARADocumentControllerSpecialisation does not forward
+    /// Not reachable through JUCE (8.0.17, 9.0.7): ARADocumentControllerSpecialisation does not forward
     /// doIsAudioModificationPreservingAudioSourceSignal, so hosts see JUCE's default (false). Kept for
     /// when JUCE exposes it (task-14 ruling).
     bool isPreservingSourceSignal(const std::string& modId) const;
