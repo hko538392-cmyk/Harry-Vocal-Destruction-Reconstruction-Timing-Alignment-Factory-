@@ -5,7 +5,7 @@ on:
 
 jobs:
   release-universal:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
@@ -26,7 +26,7 @@ jobs:
           case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "not universal"; exit 1;; esac
 
   asan-ubsan:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
@@ -40,7 +40,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
 
   tsan:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
