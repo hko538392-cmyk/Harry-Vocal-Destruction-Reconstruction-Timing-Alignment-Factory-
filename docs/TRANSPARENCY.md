@@ -25,8 +25,10 @@ capture it again.
   `grep -rnE "WebInputStream|URL\(|curl|NSURLSession|socket\(|StreamingSocket|ChildProcess|popen\(|system\(|WebBrowserComponent|osascript|telemetry" plugin dsp tools`
   prints nothing on the current source. The JUCE framework HVDA is built on contains networking classes and links
   system frameworks such as WebKit; HVDA's code does not call them.
-- **Run it with the network blocked** if you want proof on your own machine: macOS lets you run a test host under
-  `sandbox-exec -p '(version 1)(allow default)(deny network*)' <command>`.
+- **Watch it yourself.** Use a firewall such as Little Snitch, or `nettop -m tcp` / `lsof -i` while it runs, and look at
+  the process that hosts the plugin: for HVDA Editor for Logic that is `AUHostingServiceXPC_arrow` (Logic hosts
+  Audio Units out of process); for a VST3 it is your DAW. HVDA should never appear with a connection. (A
+  `sandbox-exec` wrapper only restricts the process it launches, so it does not test a plugin hosted out of process.)
 - **No telemetry, accounts, licence servers or update checks.**
 - **No microphone or camera access.** It processes the audio your DAW hands it.
 
